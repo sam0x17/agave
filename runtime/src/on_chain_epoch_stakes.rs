@@ -12,6 +12,7 @@ use {
     crate::{bank::Bank, epoch_stakes::VersionedEpochStakes},
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Epoch,
+    solana_epoch_schedule::EpochSchedule,
     solana_epoch_stakes_program::state::{
         self as stakes_format, BLS_PUBKEY_COMPRESSED_SIZE, EpochStakesEntry, RETAINED_EPOCHS,
         UNRANKED,
@@ -21,6 +22,29 @@ use {
     solana_vote_interface::state::VoteStateVersions,
     std::{collections::HashMap, sync::Arc},
 };
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "on-chain epoch stakes requires leader_schedule_slot_offset ({leader_schedule_slot_offset}) \
+     to equal slots_per_epoch ({slots_per_epoch})"
+)]
+pub(crate) struct IncompatibleEpochSchedule {
+    leader_schedule_slot_offset: u64,
+    slots_per_epoch: u64,
+}
+
+pub(crate) fn validate_epoch_schedule(
+    schedule: &EpochSchedule,
+) -> Result<(), IncompatibleEpochSchedule> {
+    // Compare normal epoch fields. Warmup epochs already use one-epoch lookahead.
+    if schedule.leader_schedule_slot_offset != schedule.slots_per_epoch {
+        return Err(IncompatibleEpochSchedule {
+            leader_schedule_slot_offset: schedule.leader_schedule_slot_offset,
+            slots_per_epoch: schedule.slots_per_epoch,
+        });
+    }
+    Ok(())
+}
 
 /// PDA seed prefix for epoch stakes accounts.
 pub const EPOCH_STAKES_SEED_PREFIX: &[u8] = b"epoch_stakes";
@@ -63,9 +87,10 @@ fn write_epoch_stakes_account(bank: &Bank, epoch: Epoch) {
     }
     // The bank indexes this snapshot by its consensus epoch, one epoch later
     // than the snapshot epoch used by the on-chain address and header.
-    let Some(epoch_stakes) = bank.epoch_stakes(epoch + 1) else {
-        return;
-    };
+    let consensus_epoch = epoch.checked_add(1).expect("snapshot epoch overflow");
+    let epoch_stakes = bank
+        .epoch_stakes(consensus_epoch)
+        .expect("on-chain epoch stakes requires the next consensus epoch's stake snapshot");
     let entries = snapshot_entries(epoch_stakes, bank.feature_set.snapshot().alpenglow);
 
     let data = stakes_format::serialize_epoch_stakes(&entries, epoch);
@@ -120,6 +145,8 @@ fn snapshot_entries(epoch_stakes: &VersionedEpochStakes, alpenglow: bool) -> Vec
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RestoreError {
+    #[error(transparent)]
+    IncompatibleEpochSchedule(#[from] IncompatibleEpochSchedule),
     #[error("missing epoch stakes account for snapshot epoch {0}")]
     Missing(Epoch),
     #[error("invalid epoch stakes account for snapshot epoch {0}")]
@@ -143,6 +170,7 @@ pub(crate) fn restore_epoch_stakes(
     else {
         return Ok(restored);
     };
+    validate_epoch_schedule(bank.epoch_schedule())?;
     // Genesis does not run process_new_epoch. The first publication is at the
     // first actual epoch boundary, even when the feature starts active.
     let activation_epoch = bank.epoch_schedule().get_epoch(activation_slot).max(1);
@@ -277,6 +305,7 @@ fn close_expired_accounts(bank: &Bank) {
 /// of the current epoch, for use by consensus in the following epoch. No earlier
 /// snapshot is backfilled. Retains the current snapshot and seven previous epochs.
 pub(crate) fn update_on_chain_epoch_stakes(bank: &Bank) {
+    validate_epoch_schedule(bank.epoch_schedule()).expect("cannot publish on-chain epoch stakes");
     write_epoch_stakes_account(bank, bank.epoch());
     close_expired_accounts(bank);
 }
@@ -989,6 +1018,20 @@ mod tests {
 
     #[test]
     fn test_epoch_stakes_full_and_incremental_snapshot_restore() {
+        check_snapshot_restore(retention_test_genesis());
+    }
+
+    #[test]
+    fn test_inactive_epoch_stakes_custom_offset_snapshot_restore() {
+        for offset in [0, MINIMUM_SLOTS_PER_EPOCH / 2, MINIMUM_SLOTS_PER_EPOCH * 2] {
+            let mut genesis = retention_test_genesis();
+            genesis.accounts.remove(&on_chain_epoch_stakes::id());
+            genesis.epoch_schedule.leader_schedule_slot_offset = offset;
+            check_snapshot_restore(genesis);
+        }
+    }
+
+    fn check_snapshot_restore(genesis: GenesisConfig) {
         use {
             crate::{
                 runtime_config::RuntimeConfig,
@@ -1002,7 +1045,6 @@ mod tests {
             solana_hash::Hash,
             tempfile::TempDir,
         };
-        let genesis = retention_test_genesis();
         let (mut bank, forks) = Bank::new_for_tests(&genesis).wrap_with_bank_forks_for_tests();
         for epoch in 1..=9 {
             bank = bank_at_epoch(&forks, bank, epoch);
@@ -1037,6 +1079,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(restored.epoch(), bank.epoch());
+            assert_eq!(restored.epoch_schedule(), bank.epoch_schedule());
             assert_eq!(
                 restored.epoch_stakes_map().len(),
                 bank.epoch_stakes_map().len()

@@ -990,6 +990,18 @@ async fn process_activate(
 ) -> ProcessResult {
     check_rpc_genesis_hash(&cluster, rpc_client).await?;
 
+    if feature_id == agave_feature_set::on_chain_epoch_stakes::id() {
+        let schedule = rpc_client.get_epoch_schedule().await?;
+        if schedule.leader_schedule_slot_offset != schedule.slots_per_epoch {
+            return Err(format!(
+                "on-chain epoch stakes requires leader_schedule_slot_offset ({}) to equal \
+                 slots_per_epoch ({})",
+                schedule.leader_schedule_slot_offset, schedule.slots_per_epoch,
+            )
+            .into());
+        }
+    }
+
     let fee_payer = config.signers[fee_payer];
     let account = rpc_client
         .get_multiple_accounts(&[feature_id])
@@ -1114,4 +1126,97 @@ async fn process_revoke(
         )
         .await;
     log_instruction_custom_error_to_str::<FeatureGateError>(result, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*, serde_json::json, solana_keypair::Keypair,
+        solana_rpc_client_api::request::RpcRequest,
+    };
+
+    #[tokio::test]
+    async fn test_epoch_stakes_activation_rejects_incompatible_schedule_even_if_forced() {
+        for offset in [0, 32, 128] {
+            for force in [
+                ForceActivation::No,
+                ForceActivation::Almost,
+                ForceActivation::Yes,
+            ] {
+                let rpc = RpcClient::new_mock_with_mocks(
+                    String::new(),
+                    HashMap::from([(
+                        RpcRequest::GetEpochSchedule,
+                        json!(EpochSchedule::custom(64, offset, false)),
+                    )]),
+                );
+                let error = process_activate(
+                    &rpc,
+                    &CliConfig::default(),
+                    agave_feature_set::on_chain_epoch_stakes::id(),
+                    ClusterType::Development,
+                    force,
+                    0,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("requires leader_schedule_slot_offset")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_epoch_stakes_schedule_check_preserves_compatible_and_other_features() {
+        let payer = Keypair::new();
+        let config = CliConfig {
+            signers: vec![&payer],
+            ..CliConfig::default()
+        };
+        for (id, offset, warmup) in [
+            (agave_feature_set::on_chain_epoch_stakes::id(), 64, false),
+            (agave_feature_set::on_chain_epoch_stakes::id(), 64, true),
+            (agave_feature_set::alpenglow::id(), 0, false),
+        ] {
+            let rpc = RpcClient::new_mock_with_mocks(
+                String::new(),
+                HashMap::from([
+                    (
+                        RpcRequest::GetEpochSchedule,
+                        json!(EpochSchedule::custom(64, offset, warmup)),
+                    ),
+                    // Reach the existing feature-account check after validating the schedule.
+                    (
+                        RpcRequest::GetMultipleAccounts,
+                        json!({"context": {"slot": 0}, "value": [
+                            solana_account_decoder::encode_ui_account(
+                                &id,
+                                &solana_feature_gate_interface::create_account(&Feature::default(), 1),
+                                solana_account_decoder::UiAccountEncoding::Base64,
+                                None,
+                                None,
+                            )
+                        ]}),
+                    ),
+                ]),
+            );
+            let error = process_activate(
+                &rpc,
+                &config,
+                id,
+                ClusterType::Development,
+                ForceActivation::No,
+                0,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("has already been activated"),
+                "{error}"
+            );
+        }
+    }
 }

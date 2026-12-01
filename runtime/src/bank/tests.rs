@@ -3055,6 +3055,9 @@ fn test_bank_epoch_vote_accounts() {
     // no warmup allows me to do the normal division stuff below
     genesis_config.epoch_schedule =
         EpochSchedule::custom(SLOTS_PER_EPOCH, LEADER_SCHEDULE_SLOT_OFFSET, false);
+    genesis_config
+        .accounts
+        .remove(&feature_set::on_chain_epoch_stakes::id());
 
     let (parent, _bank_forks) =
         Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
@@ -8749,6 +8752,9 @@ fn test_epoch_schedule_from_genesis_config() {
     );
 
     genesis_config.epoch_schedule = EpochSchedule::custom(8192, 100, true);
+    genesis_config
+        .accounts
+        .remove(&feature_set::on_chain_epoch_stakes::id());
 
     let bank = Arc::new(Bank::new_from_genesis(
         &genesis_config,
@@ -13970,4 +13976,209 @@ fn test_commit_noop_transaction_no_fees(relax_fee_payer_constraint: bool) {
         bank.capitalization(),
         bank.calculate_capitalization_for_tests()
     );
+}
+
+mod epoch_stakes_schedule {
+    use {
+        super::*,
+        crate::on_chain_epoch_stakes::{
+            RestoreError, epoch_stakes_address, restore_epoch_stakes, update_on_chain_epoch_stakes,
+        },
+        std::panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    fn genesis(offset: u64, active: bool) -> GenesisConfig {
+        let mut config = create_genesis_config_with_leader(
+            0,
+            &Pubkey::new_unique(),
+            bootstrap_validator_stake_lamports(),
+        )
+        .genesis_config;
+        config.epoch_schedule = EpochSchedule::custom(64, offset, false);
+        if !active {
+            config
+                .accounts
+                .remove(&feature_set::on_chain_epoch_stakes::id());
+        }
+        config
+    }
+
+    fn assert_rejected(f: impl FnOnce(), expected: &str) {
+        let error = catch_unwind(AssertUnwindSafe(f)).expect_err("incompatible state was accepted");
+        let message = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(message.contains(expected), "unexpected panic: {message}");
+    }
+
+    #[test]
+    fn test_genesis_rejects_incompatible_epoch_stakes_schedule() {
+        for offset in [0, 32, 128] {
+            for override_features in [false, true] {
+                let config = genesis(offset, !override_features);
+                let features = override_features.then(|| {
+                    let mut features = FeatureSet::default();
+                    features.activate(&feature_set::on_chain_epoch_stakes::id(), 0);
+                    features
+                });
+                assert_rejected(
+                    || {
+                        Bank::new_from_genesis(
+                            &config,
+                            Arc::default(),
+                            Vec::new(),
+                            None,
+                            ACCOUNTS_DB_CONFIG_FOR_TESTING,
+                            None,
+                            None,
+                            Arc::default(),
+                            None,
+                            features,
+                        );
+                    },
+                    "cannot enable on-chain epoch stakes at genesis",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_inactive_epoch_stakes_preserves_custom_schedules() {
+        for offset in [0, 32, 128] {
+            let (mut bank, forks) =
+                Bank::new_for_tests(&genesis(offset, false)).wrap_with_bank_forks_for_tests();
+            for epoch in 1..=3 {
+                let slot = bank.epoch_schedule().get_first_slot_in_epoch(epoch);
+                bank = Bank::new_from_parent_with_bank_forks(
+                    &forks,
+                    bank,
+                    SlotLeader::default(),
+                    slot,
+                );
+                assert!(
+                    !bank
+                        .feature_set
+                        .is_active(&feature_set::on_chain_epoch_stakes::id())
+                );
+                assert!(bank.get_account(&epoch_stakes_address(epoch)).is_none());
+                let restored = restore_epoch_stakes(&bank).unwrap();
+                assert_eq!(restored.len(), bank.epoch_stakes.len());
+                for (epoch, expected) in &bank.epoch_stakes {
+                    assert_eq!(
+                        restored[epoch].stakes().vote_accounts(),
+                        expected.stakes().vote_accounts(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_balance_feature_account_does_not_activate_epoch_stakes() {
+        let mut config = genesis(0, false);
+        let id = feature_set::on_chain_epoch_stakes::id();
+        config.accounts.insert(
+            id,
+            feature::create_account(
+                &Feature {
+                    activated_at: Some(0),
+                },
+                0,
+            )
+            .into(),
+        );
+        let bank = Bank::new_for_tests(&config);
+        assert!(!bank.feature_set.is_active(&id));
+        assert!(bank.get_account(&id).is_none());
+    }
+
+    #[test]
+    fn test_epoch_stakes_activation_rejects_before_mutating_features() {
+        let id = feature_set::on_chain_epoch_stakes::id();
+        for offset in [0, 32, 128] {
+            let mut bank = Bank::new_for_tests(&genesis(offset, false));
+            let account = feature::create_account(&Feature::default(), 1);
+            bank.store_account_and_update_capitalization(&id, &account);
+            let features = Arc::clone(&bank.feature_set);
+            let capitalization = bank.capitalization();
+            assert_rejected(
+                || bank.compute_and_apply_new_feature_activations(),
+                "cannot enable on-chain epoch stakes",
+            );
+            assert!(Arc::ptr_eq(&features, &bank.feature_set));
+            assert_eq!(bank.get_account(&id).unwrap(), account);
+            assert_eq!(bank.capitalization(), capitalization);
+            assert!(bank.get_account(&epoch_stakes_address(0)).is_none());
+            assert_rejected(
+                || bank.activate_feature(&id),
+                "cannot enable on-chain epoch stakes",
+            );
+            assert!(!bank.feature_set.is_active(&id));
+        }
+    }
+
+    #[test]
+    fn test_epoch_stakes_restore_rejects_incompatible_schedule() {
+        for offset in [0, 32, 128] {
+            let mut bank = Bank::new_for_tests(&genesis(64, true));
+            // Model incompatible fields in a restored snapshot, bypassing genesis checks.
+            bank.epoch_schedule.leader_schedule_slot_offset = offset;
+            assert_matches!(
+                restore_epoch_stakes(&bank),
+                Err(RestoreError::IncompatibleEpochSchedule(_))
+            );
+            assert_rejected(
+                || bank.compute_and_apply_features_after_snapshot_restore(),
+                "cannot enable on-chain epoch stakes",
+            );
+        }
+    }
+
+    #[test]
+    fn test_epoch_stakes_publication_requires_compatible_schedule_and_inputs() {
+        let mut bank = Bank::new_for_tests(&genesis(64, true));
+        let capitalization = bank.capitalization();
+        bank.epoch_stakes.remove(&1).unwrap();
+        assert_rejected(
+            || update_on_chain_epoch_stakes(&bank),
+            "requires the next consensus epoch's stake snapshot",
+        );
+        assert!(bank.get_account(&epoch_stakes_address(0)).is_none());
+        assert_eq!(bank.capitalization(), capitalization);
+
+        let mut bank = Bank::new_for_tests(&genesis(64, true));
+        update_on_chain_epoch_stakes(&bank);
+        let account = bank.get_account(&epoch_stakes_address(0)).unwrap();
+        for offset in [0, 32, 128] {
+            bank.epoch_schedule.leader_schedule_slot_offset = offset;
+            assert_rejected(
+                || update_on_chain_epoch_stakes(&bank),
+                "cannot publish on-chain epoch stakes",
+            );
+            assert_eq!(bank.get_account(&epoch_stakes_address(0)).unwrap(), account);
+        }
+    }
+
+    #[test]
+    fn test_epoch_stakes_warmup_keeps_one_epoch_lookahead() {
+        let mut config = genesis(64, true);
+        config.epoch_schedule = EpochSchedule::custom(128, 128, true);
+        let (mut bank, forks) = Bank::new_for_tests(&config).wrap_with_bank_forks_for_tests();
+        for epoch in 1..=config.epoch_schedule.first_normal_epoch + 1 {
+            let slot = bank.epoch_schedule().get_first_slot_in_epoch(epoch);
+            bank = Bank::new_from_parent_with_bank_forks(&forks, bank, SlotLeader::default(), slot);
+            let account = bank.get_account(&epoch_stakes_address(epoch)).unwrap();
+            let header =
+                solana_epoch_stakes_program::state::deserialize_header(account.data()).unwrap();
+            assert_eq!(header.epoch, epoch);
+            assert_eq!(
+                header.total_stake,
+                bank.epoch_stakes(epoch + 1).unwrap().total_stake()
+            );
+            assert!(bank.get_account(&epoch_stakes_address(epoch + 1)).is_none());
+            assert!(restore_epoch_stakes(&bank).is_ok());
+        }
+    }
 }

@@ -1373,6 +1373,22 @@ impl Bank {
             FeatureSet,
         >,
     ) -> Self {
+        let epoch_stakes_active = genesis_config
+            .accounts
+            .get(&feature_set::on_chain_epoch_stakes::id())
+            .filter(|account| account.lamports() != 0)
+            .and_then(feature::from_account)
+            .is_some_and(|feature| feature.activated_at == Some(0));
+        #[cfg(feature = "dev-context-only-utils")]
+        let epoch_stakes_active = epoch_stakes_active
+            || feature_set.as_ref().is_some_and(|features| {
+                features.is_active(&feature_set::on_chain_epoch_stakes::id())
+            });
+        if epoch_stakes_active {
+            crate::on_chain_epoch_stakes::validate_epoch_schedule(&genesis_config.epoch_schedule)
+                .expect("cannot enable on-chain epoch stakes at genesis");
+        }
+
         // Initialize the rewards thread pool while creating the first bank so
         // the first epoch boundary crossing does not pay the cost.
         let _rewards_calculation_thread_pool = rewards_calculation_thread_pool();
@@ -6303,8 +6319,9 @@ impl Bank {
     }
 
     pub fn activate_feature(&mut self, id: &Pubkey) {
-        let mut feature_set = Arc::make_mut(&mut self.feature_set).clone();
+        let mut feature_set = (*self.feature_set).clone();
         feature_set.activate(id, 0);
+        self.validate_epoch_stakes_schedule(&feature_set);
         self.feature_set = Arc::new(feature_set);
         self.refresh_slot_params();
     }
@@ -6366,6 +6383,7 @@ impl Bank {
     fn compute_and_apply_genesis_features(&mut self) {
         // Update the feature set to include all features active at this slot
         let feature_set = self.compute_active_feature_set(false).0;
+        self.validate_epoch_stakes_schedule(&feature_set);
         self.feature_set = Arc::new(feature_set);
 
         // Apply rent deprecation feature if it's active at genesis
@@ -6414,6 +6432,7 @@ impl Bank {
     fn compute_and_apply_features_after_snapshot_restore(&mut self) {
         // Update the feature set to include all features active at this slot
         let feature_set = self.compute_active_feature_set(false).0;
+        self.validate_epoch_stakes_schedule(&feature_set);
         self.feature_set = Arc::new(feature_set);
 
         self.apply_activated_features();
@@ -6425,6 +6444,7 @@ impl Bank {
         let include_pending = true;
         let (feature_set, new_feature_activations) =
             self.compute_active_feature_set(include_pending);
+        self.validate_epoch_stakes_schedule(&feature_set);
         self.feature_set = Arc::new(feature_set);
         self.refresh_slot_params();
 
@@ -6617,6 +6637,13 @@ impl Bank {
             self.get_minimum_balance_for_rent_exemption(account.data().len())
                 .max(account.lamports()),
         );
+    }
+
+    fn validate_epoch_stakes_schedule(&self, feature_set: &FeatureSet) {
+        if feature_set.is_active(&feature_set::on_chain_epoch_stakes::id()) {
+            crate::on_chain_epoch_stakes::validate_epoch_schedule(&self.epoch_schedule)
+                .expect("cannot enable on-chain epoch stakes");
+        }
     }
 
     /// Compute the active feature set based on the current bank state,
