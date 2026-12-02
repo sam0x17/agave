@@ -632,7 +632,7 @@ impl ConsensusPoolService {
         Self::send_certs(ctx, certs_to_send, stats)?;
         stats.footer_certs_received += footer_certs_received;
         if footer_certs_received >= MAX_MESSAGES_PER_RECEIVE {
-            stats.own_message_receive_limit_reached += 1;
+            stats.footer_message_receive_limit_reached += 1;
         }
         Ok(())
     }
@@ -714,12 +714,10 @@ impl ConsensusPoolService {
 fn root_block(root_bank: &Bank) -> Block {
     Block {
         slot: root_bank.slot(),
-        block_id: BlockId::from(
-            root_bank
-                .block_id()
-                // Once SIMD-0333 is active we can hard unwrap here
-                .unwrap_or_default(),
-        ),
+        block_id: root_bank
+            .block_id()
+            // Once SIMD-0333 is active we can hard unwrap here
+            .unwrap_or_default(),
     }
 }
 
@@ -747,9 +745,7 @@ mod tests {
         solana_runtime::{
             bank::SlotLeader,
             bank_forks::BankForks,
-            genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-            },
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
         std::sync::Arc,
     };
@@ -782,11 +778,8 @@ mod tests {
                 .rev()
                 .map(|i| (i.saturating_add(5).saturating_mul(100)) as u64)
                 .collect::<Vec<_>>();
-            let mut genesis = create_genesis_config_with_alpenglow_vote_accounts(
-                1_000_000_000,
-                &validator_keypairs,
-                stake,
-            );
+            let mut genesis =
+                create_genesis_config_with_vote_accounts(1_000_000_000, &validator_keypairs, stake);
             if let Some(epoch_schedule) = epoch_schedule {
                 genesis.genesis_config.epoch_schedule = epoch_schedule;
             }
@@ -999,8 +992,13 @@ mod tests {
 
         // Verify that we received a finalized slot event
         let finalized_event = events.iter().find(|event| match event {
-            VotorEvent::Finalized(block, is_fast_finalized) => {
-                block.slot == target_slot && block.block_id == block_id && *is_fast_finalized
+            VotorEvent::Finalized {
+                block,
+                finalization_type,
+            } => {
+                block.slot == target_slot
+                    && block.block_id == block_id
+                    && finalization_type.as_bool()
             }
             _ => false,
         });
@@ -1211,7 +1209,7 @@ mod tests {
 
         assert_eq!(ctx.ctx.footer_certs_receiver.len(), 1);
         assert_eq!(stats.footer_certs_received.0, MAX_MESSAGES_PER_RECEIVE);
-        assert_eq!(stats.own_message_receive_limit_reached.0, 1);
+        assert_eq!(stats.footer_message_receive_limit_reached.0, 1);
     }
 
     #[test]

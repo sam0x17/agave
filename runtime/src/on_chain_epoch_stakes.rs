@@ -59,7 +59,7 @@ pub fn epoch_stakes_address(epoch: Epoch) -> Pubkey {
 }
 
 /// Store snapshot data under the dedicated epoch stakes owner address.
-fn store_program_account(bank: &Bank, dest_addr: &Pubkey, data: &[u8]) {
+fn store_program_account(bank: &Bank, dest_addr: &Pubkey, data: Vec<u8>) {
     let rent_exempt_minimum = bank
         .rent_collector()
         .rent
@@ -69,9 +69,8 @@ fn store_program_account(bank: &Bank, dest_addr: &Pubkey, data: &[u8]) {
     // writes it. Preserve that balance when replacing the system-owned
     // placeholder so pre-funding cannot block publication or burn funds.
     let lamports = bank.get_balance(dest_addr).max(rent_exempt_minimum);
-    let mut account =
-        AccountSharedData::new(lamports, data.len(), &solana_epoch_stakes_program::id());
-    account.set_data_from_slice(data);
+    let account =
+        AccountSharedData::new_with_data(lamports, data, &solana_epoch_stakes_program::id());
     bank.store_account_and_update_capitalization(dest_addr, &account);
 }
 
@@ -94,7 +93,7 @@ fn write_epoch_stakes_account(bank: &Bank, epoch: Epoch) {
     let entries = snapshot_entries(epoch_stakes, bank.feature_set.snapshot().alpenglow);
 
     let data = stakes_format::serialize_epoch_stakes(&entries, epoch);
-    store_program_account(bank, &addr, &data);
+    store_program_account(bank, &addr, data);
 }
 
 fn snapshot_entries(epoch_stakes: &VersionedEpochStakes, alpenglow: bool) -> Vec<EpochStakesEntry> {
@@ -108,12 +107,12 @@ fn snapshot_entries(epoch_stakes: &VersionedEpochStakes, alpenglow: bool) -> Vec
         .map(|(vote_pubkey, (stake, vote_account))| {
             let view = vote_account.vote_state_view();
             let node_pubkey = *vote_account.node_pubkey();
-            let reward = view.epoch_credits_iter().last();
+            let reward = view.accumulated_lamports_iter().last();
             EpochStakesEntry {
                 vote_pubkey: *vote_pubkey,
                 node_pubkey,
                 delegated_stake: *stake,
-                accumulated_lamports: view.credits(),
+                accumulated_lamports: view.accumulated_lamports(),
                 inflation_rewards_commission_bps: view.inflation_rewards_commission(),
                 block_revenue_commission_bps: view.block_revenue_commission(),
                 bls_signer_index: rank_map
@@ -127,7 +126,7 @@ fn snapshot_entries(epoch_stakes: &VersionedEpochStakes, alpenglow: bool) -> Vec
                 root_slot: view.root_slot(),
                 pending_delegator_rewards: view.pending_delegator_rewards(),
                 last_reward_epoch: reward.map(|item| item.epoch()),
-                previous_accumulated_lamports: reward.map_or(0, |item| item.prev_credits()),
+                previous_accumulated_lamports: reward.map_or(0, |item| item.prev_lamports()),
                 inflation_rewards_collector: view
                     .inflation_rewards_collector()
                     .copied()
@@ -179,7 +178,7 @@ pub(crate) fn restore_epoch_stakes(
         let consensus_epoch = epoch.checked_add(1).ok_or(RestoreError::Invalid(epoch))?;
         let legacy = restored.get(&consensus_epoch);
         let required = epoch == bank.epoch() || legacy.is_some();
-        let account = bank.get_account_with_fixed_root(&epoch_stakes_address(epoch));
+        let account = bank.get_account(&epoch_stakes_address(epoch));
         let Some(account) =
             account.filter(|account| account.owner() == &solana_epoch_stakes_program::id())
         else {
@@ -318,8 +317,7 @@ mod tests {
             bank_forks::BankForks,
             genesis_utils::{
                 ValidatorVoteKeypairs, bootstrap_validator_stake_lamports,
-                create_genesis_config_with_alpenglow_vote_accounts,
-                create_genesis_config_with_leader,
+                create_genesis_config_with_leader, create_genesis_config_with_vote_accounts,
             },
         },
         agave_feature_set::on_chain_epoch_stakes,
@@ -599,7 +597,7 @@ mod tests {
             };
             bank.store_account_and_update_capitalization(
                 &address,
-                &AccountSharedData::new(prefunded_lamports, 0, &system_program::id()),
+                &AccountSharedData::empty(prefunded_lamports, &system_program::id()),
             );
             let capitalization = bank.capitalization();
 
@@ -685,7 +683,7 @@ mod tests {
                 store_program_account(
                     &parent,
                     &epoch_stakes_address(epoch),
-                    &stakes_format::serialize_epoch_stakes(&[], epoch),
+                    stakes_format::serialize_epoch_stakes(&[], epoch),
                 );
             }
             let donated_address = epoch_stakes_address(1);
@@ -695,15 +693,15 @@ mod tests {
             let placeholders = [
                 (
                     epoch_stakes_address(2),
-                    AccountSharedData::new(42, 0, &system_program::id()),
+                    AccountSharedData::empty(42, &system_program::id()),
                 ),
                 (
                     epoch_stakes_address(3),
-                    AccountSharedData::new(43, 17, &Pubkey::new_unique()),
+                    AccountSharedData::new_with_data(43, vec![0; 17], &Pubkey::new_unique()),
                 ),
                 (
                     epoch_stakes_address(30),
-                    AccountSharedData::new(44, 0, &system_program::id()),
+                    AccountSharedData::empty(44, &system_program::id()),
                 ),
             ];
             for (address, account) in &placeholders {
@@ -838,10 +836,10 @@ mod tests {
                 entry.block_revenue_commission_bps,
                 view.block_revenue_commission()
             );
-            assert_eq!(entry.accumulated_lamports, view.credits());
+            assert_eq!(entry.accumulated_lamports, view.accumulated_lamports());
             assert_eq!(entry.latest_vote, view.last_voted_slot());
             assert_eq!(entry.root_slot, view.root_slot());
-            assert_eq!(entry.bls_signer_index, UNRANKED);
+            assert_eq!(entry.bls_signer_index, 0);
             assert_eq!(
                 entry.bls_pubkey_compressed,
                 view.bls_pubkey_compressed()
@@ -853,12 +851,9 @@ mod tests {
     #[test]
     fn test_bls_signer_index_matches_bank_rank_map() {
         let validator_keypairs = [ValidatorVoteKeypairs::new_rand()];
-        let genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
-            1_000_000_000,
-            &validator_keypairs,
-            vec![100],
-        )
-        .genesis_config;
+        let genesis_config =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validator_keypairs, vec![100])
+                .genesis_config;
         let bank = Bank::new_for_tests(&genesis_config);
         assert!(bank.feature_set.snapshot().alpenglow);
 
@@ -891,7 +886,7 @@ mod tests {
         for duplicate_bls_key in [false, true] {
             let validator_keypairs =
                 std::array::from_fn::<_, 3, _>(|_| ValidatorVoteKeypairs::new_rand());
-            let mut genesis_config = create_genesis_config_with_alpenglow_vote_accounts(
+            let mut genesis_config = create_genesis_config_with_vote_accounts(
                 1_000_000_000,
                 &validator_keypairs,
                 vec![100; 3],
@@ -969,7 +964,7 @@ mod tests {
         ));
         bank.store_account(
             &address,
-            &AccountSharedData::new(10, 0, &system_program::id()),
+            &AccountSharedData::empty(10, &system_program::id()),
         );
         assert!(matches!(
             restore_epoch_stakes(&bank),
@@ -1041,8 +1036,8 @@ mod tests {
                 },
             },
             agave_snapshots::snapshot_config::SnapshotConfig,
+            agave_votor_messages::consensus_message::BlockId,
             solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            solana_hash::Hash,
             tempfile::TempDir,
         };
         let (mut bank, forks) = Bank::new_for_tests(&genesis).wrap_with_bank_forks_for_tests();
@@ -1050,7 +1045,7 @@ mod tests {
             bank = bank_at_epoch(&forks, bank, epoch);
         }
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
         let dirs: [TempDir; 3] = std::array::from_fn(|_| TempDir::new().unwrap());
         let config = SnapshotConfig {
             bank_snapshots_dir: dirs[0].path().to_path_buf(),
@@ -1071,7 +1066,6 @@ mod tests {
                 None,
                 Some(*bank.leader()),
                 None,
-                false,
                 false,
                 ACCOUNTS_DB_CONFIG_FOR_TESTING,
                 None,
@@ -1103,7 +1097,7 @@ mod tests {
         let full_slot = bank.slot();
         bank = bank_at_epoch(&forks, bank, 10);
         bank.fill_bank_with_ticks_for_tests();
-        bank.set_block_id(Some(Hash::default()));
+        bank.set_block_id(Some(BlockId::default()));
         let incremental = bank_to_incremental_snapshot_archive(&config, &bank, full_slot).unwrap();
         restore(&bank, Some(&incremental));
     }

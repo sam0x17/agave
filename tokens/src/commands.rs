@@ -37,7 +37,7 @@ use {
     },
     solana_system_interface::instruction as system_instruction,
     solana_transaction::Transaction,
-    solana_transaction_status::TransactionStatus,
+    solana_transaction_status_client_types::TransactionStatus,
     spl_associated_token_account_interface::address::get_associated_token_address,
     std::{
         cmp::{self},
@@ -1319,6 +1319,8 @@ pub fn test_process_distribute_stake_with_client(client: &RpcClient, sender_keyp
 mod tests {
     use {
         super::*,
+        serial_test::serial,
+        solana_clock::DEFAULT_MS_PER_SLOT,
         solana_instruction::AccountMeta,
         solana_keypair::{read_keypair_file, write_keypair_file},
         solana_native_token::LAMPORTS_PER_SOL,
@@ -1326,8 +1328,8 @@ mod tests {
         solana_signer::Signer,
         solana_stake_interface::instruction::StakeInstruction,
         solana_test_validator::TestValidator,
-        solana_transaction_status::TransactionConfirmationStatus,
-        std::slice,
+        solana_transaction_status_client_types::TransactionConfirmationStatus,
+        std::{slice, thread::sleep, time::Duration},
     };
 
     fn one_signer_message(client: &RpcClient) -> Message {
@@ -1340,46 +1342,6 @@ mod tests {
             None,
             &client.get_latest_blockhash().unwrap(),
         )
-    }
-
-    #[test]
-    fn test_process_token_allocations() {
-        let alice = Keypair::new();
-        let test_validator = simple_test_validator(alice.pubkey());
-        let url = test_validator.rpc_url();
-
-        let client = RpcClient::new_with_commitment(url, CommitmentConfig::processed());
-        test_process_distribute_tokens_with_client(&client, alice, None);
-    }
-
-    #[test]
-    fn test_process_transfer_amount_allocations() {
-        let alice = Keypair::new();
-        let test_validator = simple_test_validator(alice.pubkey());
-        let url = test_validator.rpc_url();
-
-        let client = RpcClient::new_with_commitment(url, CommitmentConfig::processed());
-        test_process_distribute_tokens_with_client(&client, alice, sol_str_to_lamports("1.5"));
-    }
-
-    #[test]
-    fn test_create_stake_allocations() {
-        let alice = Keypair::new();
-        let test_validator = simple_test_validator(alice.pubkey());
-        let url = test_validator.rpc_url();
-
-        let client = RpcClient::new_with_commitment(url, CommitmentConfig::processed());
-        test_process_create_stake_with_client(&client, alice);
-    }
-
-    #[test]
-    fn test_process_stake_allocations() {
-        let alice = Keypair::new();
-        let test_validator = simple_test_validator(alice.pubkey());
-        let url = test_validator.rpc_url();
-
-        let client = RpcClient::new_with_commitment(url, CommitmentConfig::processed());
-        test_process_distribute_stake_with_client(&client, alice);
     }
 
     #[test]
@@ -1826,7 +1788,7 @@ mod tests {
             false,
         );
         let lockup_instruction =
-            bincode::deserialize(&instructions[SET_LOCKUP_INDEX].data).unwrap();
+            wincode::deserialize(&instructions[SET_LOCKUP_INDEX].data).unwrap();
         if let StakeInstruction::SetLockup(lockup_args) = lockup_instruction {
             assert_eq!(lockup_args.unix_timestamp, Some(lockup_date.timestamp()));
             assert_eq!(lockup_args.epoch, None); // Don't change the epoch
@@ -1870,6 +1832,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_check_payer_balances_distribute_tokens_single_payer() {
         let alice = Keypair::new();
         let test_validator = simple_test_validator(alice.pubkey());
@@ -1952,6 +1915,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_check_payer_balances_distribute_tokens_separate_payers() {
         agave_logger::setup();
         let alice = Keypair::new();
@@ -2071,10 +2035,23 @@ mod tests {
     }
 
     fn simple_test_validator(alice: Pubkey) -> TestValidator {
-        TestValidator::start_with_config(alice, None, SocketAddrSpace::Unspecified)
+        let test_validator =
+            TestValidator::start_with_config(alice, None, SocketAddrSpace::Unspecified);
+        // Programs deployed at genesis are not immediately available
+        let rpc_client =
+            RpcClient::new_with_commitment(test_validator.rpc_url(), CommitmentConfig::processed());
+        while rpc_client
+            .get_slot_with_commitment(CommitmentConfig::processed())
+            .unwrap()
+            < 5
+        {
+            sleep(Duration::from_millis(DEFAULT_MS_PER_SLOT));
+        }
+        test_validator
     }
 
     #[test]
+    #[serial]
     fn test_check_payer_balances_distribute_stakes_single_payer() {
         let alice = Keypair::new();
         let test_validator = simple_test_validator(alice.pubkey());
@@ -2188,6 +2165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_check_payer_balances_distribute_stakes_separate_payers() {
         agave_logger::setup();
         let alice = Keypair::new();
@@ -2508,6 +2486,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_distribute_allocations_dump_db() {
         let sender_keypair = Keypair::new();
         let test_validator = simple_test_validator(sender_keypair.pubkey());

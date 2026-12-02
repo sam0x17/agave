@@ -38,6 +38,7 @@ conformance = [
     "solana-transaction-error/wincode",
 ]
 dev-context-only-utils = [
+    "agave-feature-set/dev-context-only-utils",
     "dep:agave-feature-set",
     "dep:qualifier_attr",
     "dep:solana-address-lookup-table-interface",
@@ -98,6 +99,7 @@ solana-program-pack = { workspace = true }
 solana-program-runtime = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rent = { workspace = true, features = ["wincode"] }
+solana-sbpf = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true, optional = true }
 solana-slot-hashes = { workspace = true, optional = true, features = ["wincode"] }
@@ -123,7 +125,6 @@ wincode = { workspace = true }
 xxhash-rust = { workspace = true, optional = true, features = ["xxh64"] }
 
 [dev-dependencies]
-assert_matches = { workspace = true }
 env_logger = { workspace = true }
 libsecp256k1 = { workspace = true }
 rand = { workspace = true }

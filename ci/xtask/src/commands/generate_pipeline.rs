@@ -137,12 +137,14 @@ fn generate_merge_queue_pipeline() -> Result<buildkite::Pipeline> {
     pipeline.set_priority(10);
     pipeline.add_step(default_sanity_step());
     pipeline.add_step(default_checks_step());
+    pipeline.add_step(default_release_check_step());
     Ok(pipeline)
 }
 
 struct PullRequestPipelineFlags {
     shellcheck: bool,
     checks: bool,
+    release_check: bool,
     feature_check: bool,
     miri: bool,
     stable_abi: bool,
@@ -179,21 +181,27 @@ impl PullRequestPipelineFlags {
                 || rust_changed
                 || changed_files.iter().any(|file| {
                     file.ends_with("ci/test-checks.sh")
+                        || file.ends_with(".toml")
                         || file == "CHANGELOG.md"
                         || file.ends_with("scripts/cargo-for-all-lock-files.sh")
                         || file.ends_with("scripts/check-dev-context-only-utils.sh")
                         || file.ends_with("scripts/agave-build-lists.sh")
                         || file.ends_with("scripts/cargo-clippy.sh")
+                        || file.ends_with("scripts/check-msrv.sh")
                         || file.ends_with("ci/do-audit.sh")
                         || file.ends_with("ci/check-install-all.sh")
                         || file.ends_with("scripts/spl-token-cli-version.sh")
-                        || file.ends_with("scripts/cargo-build-sbf-version.sh")
                 }),
+            release_check: trigger_all
+                || rust_changed
+                || changed_files
+                    .iter()
+                    .any(|file| file == ".cargo/config.toml"),
             feature_check: trigger_all
                 || rust_changed
                 || changed_files
                     .iter()
-                    .any(|file| file.starts_with("ci/feature-check/")),
+                    .any(|file| file.starts_with("ci/feature-check/") || file == "clippy.toml"),
             miri: trigger_all
                 || rust_changed
                 || changed_files
@@ -207,15 +215,17 @@ impl PullRequestPipelineFlags {
             stable: trigger_all
                 || rust_changed
                 || changed_files.iter().any(|file| {
-                    file.ends_with("ci/stable/run-partition.sh")
+                    file == ".config/nextest.toml"
+                        || file == "dev-bins/.config/nextest.toml"
+                        || file.ends_with("ci/stable/run-partition.sh")
                         || file.ends_with("ci/stable/common.sh")
                         || file.ends_with("ci/common/shared-functions.sh")
-                        || file.ends_with("ci/common/limit-threads.sh")
                 }),
             local_cluster: trigger_all
                 || rust_changed
                 || changed_files.iter().any(|file| {
-                    file.ends_with("ci/stable/run-local-cluster-partially.sh")
+                    file == ".config/nextest.toml"
+                        || file.ends_with("ci/stable/run-local-cluster-partially.sh")
                         || file.ends_with("ci/stable/common.sh")
                         || file.ends_with("ci/common/shared-functions.sh")
                 }),
@@ -225,7 +235,6 @@ impl PullRequestPipelineFlags {
                     file.ends_with("ci/test-docs.sh")
                         || file.ends_with("ci/test-stable.sh")
                         || file.ends_with("scripts/ulimit-n.sh")
-                        || file.ends_with("ci/common/limit-threads.sh")
                         || file.ends_with("ci/common/shared-functions.sh")
                 }),
             localnet: trigger_all
@@ -238,6 +247,11 @@ impl PullRequestPipelineFlags {
                         || file.ends_with("ci/upload-ci-artifact.sh")
                         || file.ends_with("scripts/configure-metrics.sh")
                         || file.ends_with("scripts/run.sh")
+                        || file.starts_with("multinode-demo/")
+                        || file == "net/common.sh"
+                        || file == "fetch-core-bpf.sh"
+                        || file == "fetch-spl.sh"
+                        || file == "fetch-programs.sh"
                 }),
             stable_sbf: trigger_all
                 || rust_changed
@@ -245,20 +259,21 @@ impl PullRequestPipelineFlags {
                     file.ends_with("ci/test-stable-sbf.sh")
                         || file.ends_with("ci/test-stable.sh")
                         || file.ends_with("scripts/ulimit-n.sh")
-                        || file.ends_with("ci/common/limit-threads.sh")
                         || file.ends_with("ci/common/shared-functions.sh")
-                        || file.ends_with("programs/sbf/install.sh")
+                        || file.starts_with("programs/sbf/")
+                        || file == "cargo-build-sbf"
                 }),
             shuttle: trigger_all
                 || rust_changed
-                || changed_files
-                    .iter()
-                    .any(|file| file.ends_with("ci/test-shuttle.sh")),
+                || changed_files.iter().any(|file| {
+                    file == ".config/nextest.toml" || file.ends_with("ci/test-shuttle.sh")
+                }),
             coverage: trigger_all
                 || rust_changed
                 || changed_files.iter().any(|file| {
                     file.ends_with("scripts/coverage.sh")
                         || file.ends_with("ci/test-coverage.sh")
+                        || file.ends_with("ci/codecov-env.sh")
                         || file.starts_with("ci/coverage/")
                 }),
             xdp_tests: trigger_all
@@ -288,6 +303,9 @@ async fn generate_pull_request_pipeline(
 
     if flags.checks {
         pipeline.add_step(default_checks_step());
+    }
+    if flags.release_check {
+        pipeline.add_step(default_release_check_step());
     }
     if flags.feature_check {
         pipeline.add_step(default_feature_check_step(5));
@@ -341,6 +359,7 @@ fn generate_full_pipeline() -> Result<buildkite::Pipeline> {
     pipeline.add_step(buildkite::Step::Wait(buildkite::WaitStep {}));
 
     pipeline.add_step(default_checks_step());
+    pipeline.add_step(default_release_check_step());
     pipeline.add_step(default_feature_check_step(5));
     pipeline.add_step(default_miri_step());
     pipeline.add_step(default_stable_abi_step());
@@ -385,7 +404,7 @@ fn default_sanity_step() -> buildkite::Step {
 fn default_shellcheck_step() -> buildkite::Step {
     buildkite::Step::Command(buildkite::CommandStep {
         name: String::from("shellcheck"),
-        command: String::from("ci/shellcheck.sh"),
+        command: String::from("ci/docker-run-default-image.sh ci/shellcheck.sh"),
         agents: Some(queue_agents()),
         timeout_in_minutes: Some(5),
         ..Default::default()
@@ -398,6 +417,16 @@ fn default_checks_step() -> buildkite::Step {
         command: String::from("ci/docker-run-default-image.sh ci/test-checks.sh"),
         agents: Some(queue_agents()),
         timeout_in_minutes: Some(20),
+        ..Default::default()
+    })
+}
+
+fn default_release_check_step() -> buildkite::Step {
+    buildkite::Step::Command(buildkite::CommandStep {
+        name: String::from("release-check"),
+        command: String::from("ci/docker-run-default-image.sh cargo xtask release-check"),
+        agents: Some(queue_agents()),
+        timeout_in_minutes: Some(15),
         ..Default::default()
     })
 }
@@ -423,17 +452,19 @@ fn default_feature_check_step(parallel: u64) -> buildkite::Step {
             }));
     }
 
-    group
-        .steps
-        .push(buildkite::Step::Command(buildkite::CommandStep {
-            name: String::from("feature-check-dev-bins"),
-            command: String::from(
-                "ci/docker-run-default-image.sh ci/feature-check/test-feature-dev-bins.sh",
-            ),
-            agents: Some(queue_agents()),
-            timeout_in_minutes: Some(20),
-            ..Default::default()
-        }));
+    for workspace in ["dev-bins", "sbf", "xtask"] {
+        group
+            .steps
+            .push(buildkite::Step::Command(buildkite::CommandStep {
+                name: format!("feature-check-{workspace}"),
+                command: format!(
+                    "ci/docker-run-default-image.sh ci/feature-check/test-feature-{workspace}.sh"
+                ),
+                agents: Some(queue_agents()),
+                timeout_in_minutes: Some(20),
+                ..Default::default()
+            }));
+    }
 
     buildkite::Step::Group(group)
 }
@@ -453,7 +484,7 @@ fn default_stable_abi_step() -> buildkite::Step {
         name: String::from("stable-abi"),
         command: String::from("ci/docker-run-default-image.sh ci/test-stable-abi.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(30),
+        timeout_in_minutes: Some(20),
         ..Default::default()
     })
 }
@@ -491,7 +522,7 @@ fn default_stable_step(parallel: u64) -> buildkite::Step {
                  ./dev-bins/Cargo.toml",
             ),
             agents: Some(queue_agents()),
-            timeout_in_minutes: Some(35),
+            timeout_in_minutes: Some(15),
             ..Default::default()
         }));
 
@@ -513,7 +544,7 @@ fn default_local_cluster_step(parallel: u64) -> buildkite::Step {
                      {parallel}"
                 ),
                 agents: Some(queue_agents()),
-                timeout_in_minutes: Some(15),
+                timeout_in_minutes: Some(20),
                 retry: Some(HashMap::from([(
                     String::from("automatic"),
                     String::from("true"),
@@ -539,17 +570,19 @@ fn default_localnet_step() -> buildkite::Step {
         name: String::from("localnet"),
         command: String::from("ci/docker-run-default-image.sh ci/stable/run-localnet.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(30),
+        timeout_in_minutes: Some(20),
         ..Default::default()
     })
 }
 
 fn default_xdp_test_step() -> buildkite::Step {
+    let mut agents = queue_agents();
+    agents.insert(String::from("kernel"), String::from("host"));
     buildkite::Step::Command(buildkite::CommandStep {
         name: String::from("xdp-test"),
         command: String::from("ci/docker-run-default-image.sh ci/test-xdp.sh"),
-        agents: Some(queue_agents()),
-        timeout_in_minutes: Some(25),
+        agents: Some(agents),
+        timeout_in_minutes: Some(10),
         env: Some(HashMap::from([
             (
                 String::from("EXTRA_DOCKER_RUN_ARGS"),
@@ -572,7 +605,7 @@ fn default_stable_sbf_step() -> buildkite::Step {
         name: String::from("stable-sbf"),
         command: String::from("ci/docker-run-default-image.sh ci/test-stable-sbf.sh"),
         agents: Some(queue_agents()),
-        timeout_in_minutes: Some(35),
+        timeout_in_minutes: Some(25),
         ..Default::default()
     })
 }
@@ -600,7 +633,7 @@ fn default_coverage_step(parallel: u64) -> buildkite::Step {
                 name: format!("coverage-{i}"),
                 command: format!("ci/docker-run-default-image.sh ci/coverage/part-{i}.sh"),
                 agents: Some(queue_agents()),
-                timeout_in_minutes: Some(60),
+                timeout_in_minutes: Some(30),
                 env: Some(HashMap::from([(
                     String::from("FETCH_CODECOV_ENVS"),
                     String::from("true"),
@@ -655,6 +688,7 @@ mod tests {
         let f = flags(&["README.md"]);
         assert!(!f.shellcheck);
         assert!(!f.checks);
+        assert!(!f.release_check);
         assert!(!f.feature_check);
         assert!(!f.miri);
         assert!(!f.stable_abi);
@@ -672,6 +706,7 @@ mod tests {
     fn test_rust_nightly_version_toml_triggers_all() {
         let f = flags(&["ci/rust-nightly-version.toml"]);
         assert!(f.checks);
+        assert!(f.release_check);
         assert!(f.feature_check);
         assert!(f.miri);
         assert!(f.stable_abi);
@@ -689,6 +724,7 @@ mod tests {
     fn test_docker_change_triggers_all() {
         let f = flags(&["ci/docker/Dockerfile"]);
         assert!(f.checks);
+        assert!(f.release_check);
         assert!(f.feature_check);
         assert!(f.miri);
         assert!(f.stable_abi);
@@ -706,6 +742,7 @@ mod tests {
     fn test_rust_change_triggers_all() {
         let f = flags(&["core/src/lib.rs"]);
         assert!(f.checks);
+        assert!(f.release_check);
         assert!(f.feature_check);
         assert!(f.miri);
         assert!(f.stable_abi);
@@ -737,6 +774,7 @@ mod tests {
         let f = flags(&["some/random/script.sh"]);
         assert!(f.shellcheck);
         assert!(!f.checks);
+        assert!(!f.release_check);
         assert!(!f.feature_check);
         assert!(!f.miri);
         assert!(!f.stable_abi);
@@ -756,6 +794,7 @@ mod tests {
         assert!(f.shellcheck);
         assert!(f.docs);
         assert!(!f.checks);
+        assert!(!f.release_check);
         assert!(!f.feature_check);
         assert!(!f.miri);
         assert!(!f.stable_abi);
@@ -766,5 +805,12 @@ mod tests {
         assert!(!f.shuttle);
         assert!(!f.coverage);
         assert!(!f.xdp_tests);
+    }
+
+    #[test]
+    fn test_cargo_config_triggers_release_check() {
+        let f = flags(&[".cargo/config.toml"]);
+        assert!(f.release_check);
+        assert!(f.checks);
     }
 }

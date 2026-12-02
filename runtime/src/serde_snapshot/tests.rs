@@ -2,15 +2,25 @@
 mod serde_snapshot_tests {
     use {
         crate::{
-            bank::BankHashStats,
-            serde_snapshot::{
-                AccountsDbFields, SerializableAccountsDb, SnapshotAccountsDbFields,
-                deserialize_wincode_from, reconstruct_accountsdb_from_fields,
-                remap_append_vec_file, serialize_into,
+            bank::{Bank, BankHashStats, BankId, test_utils as bank_test_utils},
+            epoch_stakes::{
+                EpochAuthorizedVoters, EpochStakes, NodeIdToVoteAccounts, VersionedEpochStakes,
             },
-            snapshot_utils::StorageAndNextAccountsFileId,
+            genesis_utils::{
+                GenesisConfigInfo, activate_all_features, create_genesis_config_with_leader,
+            },
+            runtime_config::RuntimeConfig,
+            serde_snapshot::{
+                self, AccountsDbFields, BANK_SNAPSHOT_CONFIG, ExtraFieldsToSerialize,
+                SerializableAccountsDb, SnapshotStreams, deserialize_from,
+                reconstruct_accountsdb_from_fields, remap_append_vec_file, serialize_into,
+            },
+            snapshot_bank_utils,
+            snapshot_utils::create_tmp_accounts_dir_for_tests,
         },
         agave_fs::{FileInfo, buffered_reader::FileBufRead as _, io_setup::IoSetupState},
+        agave_snapshots::snapshot_config::SnapshotConfig,
+        agave_votor_messages::consensus_message::BlockId,
         rand::{Rng, rng},
         solana_account::{AccountSharedData, ReadableAccount},
         solana_accounts_db::{
@@ -28,15 +38,16 @@ mod serde_snapshot_tests {
             accounts_file::{AccountsFile, AccountsFileError},
             ancestors::Ancestors,
         },
-        solana_clock::Slot,
         solana_epoch_schedule::EpochSchedule,
+        solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
         std::{
             fs::File,
-            io::{self, BufReader, Cursor, Read, Write},
+            io::{self, BufReader, BufWriter, Cursor, Read, Write},
+            mem,
             ops::RangeFull,
-            path::{Path, PathBuf},
-            sync::{Arc, atomic::Ordering},
+            path::Path,
+            sync::{Arc, OnceLock, atomic::Ordering},
         },
         tempfile::TempDir,
         test_case::test_case,
@@ -52,62 +63,49 @@ mod serde_snapshot_tests {
 
     fn context_accountsdb_from_stream<R>(
         stream: &mut BufReader<R>,
-        account_paths: &[PathBuf],
-        storage_and_next_append_vec_id: StorageAndNextAccountsFileId,
-        accounts_db_config: AccountsDbConfig,
+        accounts_db: AccountsDb,
     ) -> agave_snapshots::Result<AccountsDb>
     where
         R: Read,
     {
         // read and deserialise the accounts database directly from the stream
-        let accounts_db_fields: AccountsDbFields = deserialize_wincode_from(&mut *stream)?;
-        let snapshot_accounts_db_fields = SnapshotAccountsDbFields {
-            full_snapshot_accounts_db_fields: accounts_db_fields,
-            incremental_snapshot_accounts_db_fields: None,
-        };
+        let _: AccountsDbFields = deserialize_from(&mut *stream, BANK_SNAPSHOT_CONFIG)?;
         let (accounts_db, _) = reconstruct_accountsdb_from_fields(
-            snapshot_accounts_db_fields,
-            account_paths,
-            storage_and_next_append_vec_id,
-            None,
-            false,
-            accounts_db_config,
-            None,
-            Arc::default(),
+            accounts_db,
+            snapshot_bank_utils::index_generator(None, false),
         )?;
         Ok(accounts_db)
     }
 
     fn accountsdb_from_stream<R>(
         stream: &mut BufReader<R>,
-        account_paths: &[PathBuf],
-        storage_and_next_append_vec_id: StorageAndNextAccountsFileId,
-        accounts_db_config: AccountsDbConfig,
+        accounts_db: AccountsDb,
     ) -> agave_snapshots::Result<AccountsDb>
     where
         R: Read,
     {
-        context_accountsdb_from_stream::<R>(
-            stream,
-            account_paths,
-            storage_and_next_append_vec_id,
-            accounts_db_config,
-        )
+        context_accountsdb_from_stream::<R>(stream, accounts_db)
     }
 
-    fn accounts_db_fields_to_stream<W>(stream: &mut W, slot: Slot) -> wincode::WriteResult<()>
+    fn accounts_db_fields_to_stream<W>(stream: &mut W) -> wincode::WriteResult<()>
     where
         W: Write,
     {
         let bank_hash_stats = BankHashStats::default();
-        serialize_into(stream, &SerializableAccountsDb::new(slot, bank_hash_stats))
+        serialize_into(
+            stream,
+            &SerializableAccountsDb::new(bank_hash_stats),
+            BANK_SNAPSHOT_CONFIG,
+        )
     }
 
-    /// Simulates the unpacking & storage reconstruction done during snapshot unpacking
+    /// Simulates the unpacking & storage reconstruction done during snapshot unpacking, attaching
+    /// copies of the storages of `accounts_db` in `output_dir` to `new_accounts_db`.
     fn copy_append_vecs(
         accounts_db: &AccountsDb,
         output_dir: impl AsRef<Path>,
-    ) -> Result<StorageAndNextAccountsFileId, AccountsFileError> {
+        new_accounts_db: &mut AccountsDb,
+    ) -> Result<(), AccountsFileError> {
         let storage_entries = accounts_db.get_storages(RangeFull).0;
         let storage: AccountStorageMap = AccountStorageMap::with_capacity(storage_entries.len());
         let mut next_append_vec_id = 0;
@@ -120,7 +118,9 @@ mod serde_snapshot_tests {
             // Copy file to new directory
             let file_name = AccountsFile::file_name(storage_entry.slot(), storage_entry.id());
             let output_path = output_dir.as_ref().join(file_name);
-            buf_reader.set_file(file.as_ref(), storage_entry.accounts.len() as u64)?;
+            if let Some(file) = file {
+                buf_reader.set_file(file.as_ref(), file.read_limit())?;
+            }
             let reader = AccountStorageReader::new(
                 storage_entry,
                 None,
@@ -133,7 +133,7 @@ mod serde_snapshot_tests {
 
             // Read new file into append-vec and build new entry
             let file_info = FileInfo::new_from_path(output_path)?;
-            let accounts_file = AccountsFile::new_for_startup(file_info)?;
+            let accounts_file = AccountsFile::open_append_vec(file_info)?;
             let new_storage_entry = AccountStorageEntry::new_existing(
                 storage_entry.slot(),
                 storage_entry.id(),
@@ -144,34 +144,26 @@ mod serde_snapshot_tests {
             storage.insert(new_storage_entry.slot(), Arc::new(new_storage_entry));
         }
 
-        Ok(StorageAndNextAccountsFileId {
-            storage,
-            next_append_vec_id: AtomicAccountsFileId::new(next_append_vec_id + 1),
-        })
+        new_accounts_db.initialize_storages(storage, next_append_vec_id + 1);
+        Ok(())
     }
 
     fn reconstruct_accounts_db_via_serialization(
         accounts: &AccountsDb,
-        slot: Slot,
         accounts_db_config: AccountsDbConfig,
     ) -> AccountsDb {
         let mut writer = Cursor::new(vec![]);
-        accounts_db_fields_to_stream(&mut writer, slot).unwrap();
+        accounts_db_fields_to_stream(&mut writer).unwrap();
 
         let buf = writer.into_inner();
         let mut reader = BufReader::new(&buf[..]);
         let copied_accounts = TempDir::new().unwrap();
 
         // Simulate obtaining a copy of the AppendVecs from a tarball
-        let storage_and_next_append_vec_id =
-            copy_append_vecs(accounts, copied_accounts.path()).unwrap();
-        let mut accounts_db = accountsdb_from_stream(
-            &mut reader,
-            &[],
-            storage_and_next_append_vec_id,
-            accounts_db_config,
-        )
-        .unwrap();
+        let mut accounts_db =
+            AccountsDb::new_with_config(Vec::new(), accounts_db_config, None, Arc::default());
+        copy_append_vecs(accounts, copied_accounts.path(), &mut accounts_db).unwrap();
+        let mut accounts_db = accountsdb_from_stream(&mut reader, accounts_db).unwrap();
 
         // The append vecs will be used from `copied_accounts` directly by the new AccountsDb so keep
         // its TempDir alive
@@ -188,9 +180,9 @@ mod serde_snapshot_tests {
         for _ in 1..num {
             let idx = rng().random_range(0..num - 1);
             let ancestors = Ancestors::from(vec![0]);
-            let account = accounts.load_without_fixed_root(&ancestors, &pubkeys[idx]);
+            let account = accounts.load(&ancestors, &pubkeys[idx]);
             let account1 = Some((
-                AccountSharedData::new((idx + 1) as u64, 0, AccountSharedData::default().owner()),
+                AccountSharedData::empty((idx + 1) as u64, AccountSharedData::default().owner()),
                 0,
             ));
             assert_eq!(account, account1);
@@ -212,8 +204,13 @@ mod serde_snapshot_tests {
         let ancestors = Ancestors::from(vec![slot]);
 
         for (i, pubkey) in pubkeys.iter().enumerate() {
-            let account = AccountSharedData::new(i as u64 + 1, 0, &Pubkey::default());
-            accounts.store_accounts((slot, [(pubkey, &account)].as_slice()), 0, None, &ancestors);
+            let account = AccountSharedData::empty(i as u64 + 1, &Pubkey::default());
+            accounts.store_accounts(
+                (slot, [(pubkey, &account)].as_slice()),
+                BankId::new(0),
+                None,
+                &ancestors,
+            );
         }
         check_accounts_local(&accounts, &pubkeys, 100);
         accounts.accounts_db.add_root_and_flush_write_cache(slot);
@@ -222,25 +219,29 @@ mod serde_snapshot_tests {
             .calculate_accounts_lt_hash_at_startup_from_index(&Ancestors::default());
 
         let mut writer = Cursor::new(vec![]);
-        accounts_db_fields_to_stream(&mut writer, slot).unwrap();
+        accounts_db_fields_to_stream(&mut writer).unwrap();
 
         let copied_accounts = TempDir::new().unwrap();
 
         // Simulate obtaining a copy of the AppendVecs from a tarball
-        let storage_and_next_append_vec_id =
-            copy_append_vecs(&accounts.accounts_db, copied_accounts.path()).unwrap();
+        let (_accounts_dir, daccounts_paths) = get_temp_accounts_paths(2).unwrap();
+        let mut daccounts_db = AccountsDb::new_with_config(
+            daccounts_paths,
+            ACCOUNTS_DB_CONFIG_FOR_TESTING,
+            None,
+            Arc::default(),
+        );
+        copy_append_vecs(
+            &accounts.accounts_db,
+            copied_accounts.path(),
+            &mut daccounts_db,
+        )
+        .unwrap();
 
         let buf = writer.into_inner();
         let mut reader = BufReader::new(&buf[..]);
-        let (_accounts_dir, daccounts_paths) = get_temp_accounts_paths(2).unwrap();
         let daccounts = Accounts::new(Arc::new(
-            accountsdb_from_stream(
-                &mut reader,
-                &daccounts_paths,
-                storage_and_next_append_vec_id,
-                ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            )
-            .unwrap(),
+            accountsdb_from_stream(&mut reader, daccounts_db).unwrap(),
         ));
         check_accounts_local(&daccounts, &pubkeys, 100);
         let daccounts_hash = accounts
@@ -253,14 +254,14 @@ mod serde_snapshot_tests {
     fn test_remove_unrooted_slot_snapshot() {
         agave_logger::setup();
         let unrooted_slot = 9;
-        let unrooted_bank_id = 9;
+        let unrooted_bank_id = BankId::new(9);
         let db = AccountsDb::default_for_tests();
         let key = solana_pubkey::new_rand();
-        let account0 = AccountSharedData::new(1, 0, &key);
+        let account0 = AccountSharedData::empty(1, &key);
         db.store_for_tests((unrooted_slot, [(&key, &account0)].as_slice()));
 
         // Purge the slot
-        db.remove_unrooted_slots(&[(unrooted_slot, unrooted_bank_id)]);
+        db.mark_banks_removed(&[(unrooted_slot, unrooted_bank_id)]);
 
         // Add a new root
         let key2 = solana_pubkey::new_rand();
@@ -269,11 +270,7 @@ mod serde_snapshot_tests {
         db.add_root_and_flush_write_cache(new_root);
 
         // Simulate reconstruction from snapshot
-        let db = reconstruct_accounts_db_via_serialization(
-            &db,
-            new_root,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let db = reconstruct_accounts_db_via_serialization(&db, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         // Check root account exists
         db.assert_load_account(new_root, key2, 1);
@@ -315,7 +312,7 @@ mod serde_snapshot_tests {
             accounts.modify_accounts(&pubkeys, latest_slot, 10, 3);
             // Overwrite account 30 from slot 0 with lamports=0 into slot 1.
             // Slot 1 should now have 10 + 1 = 11 accounts
-            let account = AccountSharedData::new(0, 0, AccountSharedData::default().owner());
+            let account = AccountSharedData::empty(0, AccountSharedData::default().owner());
             accounts.store_for_tests((latest_slot, [(&pubkeys[30], &account)].as_slice()));
 
             // Create 10 new accounts in slot 1, should now have 11 + 10 = 21
@@ -334,7 +331,7 @@ mod serde_snapshot_tests {
             accounts.clean_accounts_for_tests();
             // Overwrite account 31 from slot 0 with lamports=0 into slot 2.
             // Slot 2 should now have 20 + 1 = 21 accounts
-            let account = AccountSharedData::new(0, 0, AccountSharedData::default().owner());
+            let account = AccountSharedData::empty(0, AccountSharedData::default().owner());
             accounts.store_for_tests((latest_slot, [(&pubkeys[31], &account)].as_slice()));
 
             // Create 10 new accounts in slot 2. Slot 2 should now have
@@ -358,7 +355,6 @@ mod serde_snapshot_tests {
 
             let daccounts = reconstruct_accounts_db_via_serialization(
                 &accounts,
-                latest_slot,
                 ACCOUNTS_DB_CONFIG_FOR_TESTING,
             );
 
@@ -391,14 +387,13 @@ mod serde_snapshot_tests {
 
         let some_lamport = 223;
         let zero_lamport = 0;
-        let no_data = 0;
         let owner = *AccountSharedData::default().owner();
 
-        let account = AccountSharedData::new(some_lamport, no_data, &owner);
+        let account = AccountSharedData::empty(some_lamport, &owner);
         let pubkey = solana_pubkey::new_rand();
-        let zero_lamport_account = AccountSharedData::new(zero_lamport, no_data, &owner);
+        let zero_lamport_account = AccountSharedData::empty(zero_lamport, &owner);
 
-        let account2 = AccountSharedData::new(some_lamport + 1, no_data, &owner);
+        let account2 = AccountSharedData::empty(some_lamport + 1, &owner);
         let pubkey2 = solana_pubkey::new_rand();
 
         let accounts = AccountsDb::default_for_tests();
@@ -421,11 +416,8 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("accounts_post_purge");
 
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         accounts.print_accounts_stats("reconstructed");
 
@@ -434,24 +426,23 @@ mod serde_snapshot_tests {
 
     fn with_chained_zero_lamport_accounts<F>(f: F)
     where
-        F: Fn(AccountsDb, Slot) -> AccountsDb,
+        F: Fn(AccountsDb) -> AccountsDb,
     {
         let some_lamport = 223;
         let zero_lamport = 0;
         let dummy_lamport = 999;
-        let no_data = 0;
         let owner = *AccountSharedData::default().owner();
 
-        let account = AccountSharedData::new(some_lamport, no_data, &owner);
-        let account2 = AccountSharedData::new(some_lamport + 100_001, no_data, &owner);
-        let account3 = AccountSharedData::new(some_lamport + 100_002, no_data, &owner);
-        let zero_lamport_account = AccountSharedData::new(zero_lamport, no_data, &owner);
+        let account = AccountSharedData::empty(some_lamport, &owner);
+        let account2 = AccountSharedData::empty(some_lamport + 100_001, &owner);
+        let account3 = AccountSharedData::empty(some_lamport + 100_002, &owner);
+        let zero_lamport_account = AccountSharedData::empty(zero_lamport, &owner);
 
         let pubkey = solana_pubkey::new_rand();
         let purged_pubkey1 = solana_pubkey::new_rand();
         let purged_pubkey2 = solana_pubkey::new_rand();
 
-        let dummy_account = AccountSharedData::new(dummy_lamport, no_data, &owner);
+        let dummy_account = AccountSharedData::empty(dummy_lamport, &owner);
         let dummy_pubkey = Pubkey::default();
 
         let accounts = AccountsDb::default_for_tests();
@@ -482,7 +473,7 @@ mod serde_snapshot_tests {
 
         accounts.print_accounts_stats("pre_f");
 
-        let accounts = f(accounts, current_slot);
+        let accounts = f(accounts);
 
         accounts.print_accounts_stats("post_f");
 
@@ -503,37 +494,28 @@ mod serde_snapshot_tests {
     #[test]
     fn test_accounts_purge_chained_purge_before_snapshot_restore() {
         agave_logger::setup();
-        with_chained_zero_lamport_accounts(|accounts, current_slot| {
+        with_chained_zero_lamport_accounts(|accounts| {
             // If there is no latest full snapshot, zero lamport accounts can be cleaned and
             // removed immediately. Set latest full snapshot slot to zero to avoid cleaning
             // zero lamport accounts
             accounts.set_latest_full_snapshot_slot(0);
             accounts.clean_accounts_for_tests();
-            reconstruct_accounts_db_via_serialization(
-                &accounts,
-                current_slot,
-                ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            )
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
 
     #[test]
     fn test_accounts_purge_chained_purge_after_snapshot_restore() {
         agave_logger::setup();
-        with_chained_zero_lamport_accounts(|accounts, current_slot| {
+        with_chained_zero_lamport_accounts(|accounts| {
             let accounts = reconstruct_accounts_db_via_serialization(
                 &accounts,
-                current_slot,
                 ACCOUNTS_DB_CONFIG_FOR_TESTING,
             );
             accounts.print_accounts_stats("after_reconstruct");
             accounts.set_latest_full_snapshot_slot(0);
             accounts.clean_accounts_for_tests();
-            reconstruct_accounts_db_via_serialization(
-                &accounts,
-                current_slot,
-                ACCOUNTS_DB_CONFIG_FOR_TESTING,
-            )
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING)
         });
     }
 
@@ -542,14 +524,13 @@ mod serde_snapshot_tests {
         agave_logger::setup();
         let old_lamport = 223;
         let zero_lamport = 0;
-        let no_data = 0;
         let owner = *AccountSharedData::default().owner();
 
-        let account = AccountSharedData::new(old_lamport, no_data, &owner);
-        let account2 = AccountSharedData::new(old_lamport + 100_001, no_data, &owner);
-        let account3 = AccountSharedData::new(old_lamport + 100_002, no_data, &owner);
-        let dummy_account = AccountSharedData::new(99_999_999, no_data, &owner);
-        let zero_lamport_account = AccountSharedData::new(zero_lamport, no_data, &owner);
+        let account = AccountSharedData::empty(old_lamport, &owner);
+        let account2 = AccountSharedData::empty(old_lamport + 100_001, &owner);
+        let account3 = AccountSharedData::empty(old_lamport + 100_002, &owner);
+        let dummy_account = AccountSharedData::empty(99_999_999, &owner);
+        let zero_lamport_account = AccountSharedData::empty(zero_lamport, &owner);
 
         let pubkey = solana_pubkey::new_rand();
         let dummy_pubkey = solana_pubkey::new_rand();
@@ -594,11 +575,8 @@ mod serde_snapshot_tests {
         accounts.add_root_and_flush_write_cache(current_slot);
 
         accounts.print_count_and_status("before reconstruct");
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
         accounts.set_latest_full_snapshot_slot(0);
         accounts.print_count_and_status("before purge zero");
         accounts.clean_accounts_for_tests();
@@ -616,15 +594,14 @@ mod serde_snapshot_tests {
         agave_logger::setup();
         let old_lamport = 223;
         let zero_lamport = 0;
-        let no_data = 0;
         let dummy_lamport = 999_999;
         let owner = *AccountSharedData::default().owner();
 
-        let account = AccountSharedData::new(old_lamport, no_data, &owner);
-        let account2 = AccountSharedData::new(old_lamport + 100_001, no_data, &owner);
-        let account3 = AccountSharedData::new(old_lamport + 100_002, no_data, &owner);
-        let dummy_account = AccountSharedData::new(dummy_lamport, no_data, &owner);
-        let zero_lamport_account = AccountSharedData::new(zero_lamport, no_data, &owner);
+        let account = AccountSharedData::empty(old_lamport, &owner);
+        let account2 = AccountSharedData::empty(old_lamport + 100_001, &owner);
+        let account3 = AccountSharedData::empty(old_lamport + 100_002, &owner);
+        let dummy_account = AccountSharedData::empty(dummy_lamport, &owner);
+        let zero_lamport_account = AccountSharedData::empty(zero_lamport, &owner);
 
         let pubkey1 = solana_pubkey::new_rand();
         let pubkey2 = solana_pubkey::new_rand();
@@ -639,7 +616,7 @@ mod serde_snapshot_tests {
         current_slot += 1;
         accounts.store_for_tests((current_slot, [(&pubkey1, &account)].as_slice()));
         accounts.store_for_tests((current_slot, [(&pubkey2, &account)].as_slice()));
-        accounts.add_root(current_slot);
+        accounts.add_root_for_tests(current_slot);
 
         // B: Test multiple updates to pubkey1 in a single slot/storage
         current_slot += 1;
@@ -669,12 +646,12 @@ mod serde_snapshot_tests {
 
         // The zero lamport account was converted to a tombstone, so pubkey1 is out of the index
         assert!(!accounts.contains(&pubkey1));
-        accounts.add_root(current_slot);
+        accounts.add_root_for_tests(current_slot);
 
         // E: Avoid missing bank hash error
         current_slot += 1;
         accounts.store_for_tests((current_slot, [(&dummy_pubkey, &dummy_account)].as_slice()));
-        accounts.add_root(current_slot);
+        accounts.add_root_for_tests(current_slot);
 
         accounts.assert_not_load_account(current_slot, pubkey1);
         accounts.assert_load_account(current_slot, pubkey2, old_lamport);
@@ -688,11 +665,8 @@ mod serde_snapshot_tests {
         accounts.clean_accounts_for_tests();
 
         // Reconstruct the database from the snapshot to simulate a restore
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
 
         // At this point pubkey 1 has been restored as a zero lamport account
         accounts.assert_load_account(current_slot, pubkey1, zero_lamport);
@@ -721,10 +695,9 @@ mod serde_snapshot_tests {
             .collect();
 
         let some_lamport = 223;
-        let no_data = 0;
         let owner = *AccountSharedData::default().owner();
 
-        let account = AccountSharedData::new(some_lamport, no_data, &owner);
+        let account = AccountSharedData::empty(some_lamport, &owner);
 
         let mut current_slot = 0;
 
@@ -765,11 +738,8 @@ mod serde_snapshot_tests {
 
         let accounts_lt_hash_pre =
             accounts.calculate_accounts_lt_hash_at_startup_from_index(&no_ancestors);
-        let accounts = reconstruct_accounts_db_via_serialization(
-            &accounts,
-            current_slot,
-            ACCOUNTS_DB_CONFIG_FOR_TESTING,
-        );
+        let accounts =
+            reconstruct_accounts_db_via_serialization(&accounts, ACCOUNTS_DB_CONFIG_FOR_TESTING);
         let accounts_lt_hash_post =
             accounts.calculate_accounts_lt_hash_at_startup_from_index(&no_ancestors);
         assert_eq!(accounts_lt_hash_pre, accounts_lt_hash_post);
@@ -840,5 +810,254 @@ mod serde_snapshot_tests {
             &mut num_collisions,
         )
         .unwrap();
+    }
+
+    /// Test roundtrip serialize/deserialize of a bank
+    #[test]
+    fn test_serialize_bank_snapshot() {
+        let leader_id = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_leader(500, &leader_id, LAMPORTS_PER_SOL);
+        genesis_config.epoch_schedule = EpochSchedule::custom(400, 400, false);
+        let (bank0, bank_forks) =
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+        let deposit_amount = bank0.get_minimum_balance_for_rent_exemption(0);
+        let bank1 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank0.clone(),
+            *bank0.leader(),
+            1,
+        );
+
+        // Create an account on a non-root fork
+        let key1 = Pubkey::new_unique();
+        bank_test_utils::deposit(&bank1, &key1, deposit_amount).unwrap();
+
+        let bank2_slot = 2;
+        let bank0_leader = *bank0.leader();
+        let bank2 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank0,
+            bank0_leader,
+            bank2_slot,
+        );
+
+        // Test new account
+        let key2 = Pubkey::new_unique();
+        bank_test_utils::deposit(&bank2, &key2, deposit_amount).unwrap();
+        assert_eq!(bank2.get_balance(&key2), deposit_amount);
+
+        let key3 = Pubkey::new_unique();
+        bank_test_utils::deposit(&bank2, &key3, 0).unwrap();
+
+        let accounts_db = &bank2.rc.accounts.accounts_db;
+
+        bank2.set_block_id(Some(BlockId::default()));
+        bank2.squash();
+        bank2.force_flush_accounts_cache();
+
+        let mut buf = Vec::new();
+        let cursor = Cursor::new(&mut buf);
+        let mut writer = BufWriter::new(cursor);
+        {
+            let mut bank_fields = bank2.get_fields_to_serialize();
+            let versioned_epoch_stakes = mem::take(&mut bank_fields.versioned_epoch_stakes);
+            let accounts_lt_hash = Some(bank_fields.accounts_lt_hash.clone().into());
+            let block_id = Some(bank_fields.block_id);
+            serde_snapshot::serialize_bank_snapshot_into(
+                &mut writer,
+                bank_fields,
+                bank2.get_bank_hash_stats(),
+                ExtraFieldsToSerialize {
+                    lamports_per_signature: bank2.fee_rate_governor.lamports_per_signature,
+                    unused_incremental_snapshot_persistence: None,
+                    unused_epoch_accounts_hash: None,
+                    versioned_epoch_stakes,
+                    accounts_lt_hash,
+                    block_id,
+                },
+            )
+            .unwrap();
+        }
+        drop(writer);
+
+        // Now deserialize the serialized bank and ensure it matches the original bank
+
+        // Create a new set of directories for this bank's accounts
+        let (_accounts_dir, dbank_paths) = get_temp_accounts_paths(4).unwrap();
+        // Create a directory to simulate AppendVecs unpackaged from a snapshot tar
+        let copied_accounts = TempDir::new().unwrap();
+        let mut dbank_accounts_db = AccountsDb::new_with_config(
+            dbank_paths,
+            ACCOUNTS_DB_CONFIG_FOR_TESTING,
+            None,
+            Arc::default(),
+        );
+        copy_append_vecs(accounts_db, copied_accounts.path(), &mut dbank_accounts_db).unwrap();
+
+        let cursor = Cursor::new(buf.as_slice());
+        let mut reader = BufReader::new(cursor);
+        let mut snapshot_streams = SnapshotStreams {
+            full_snapshot_stream: &mut reader,
+            incremental_snapshot_stream: None,
+        };
+        let (dbank, _) = serde_snapshot::bank_from_streams(
+            &mut snapshot_streams,
+            dbank_accounts_db,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dbank.get_balance(&key1), 0);
+        assert_eq!(dbank.get_balance(&key2), deposit_amount);
+        assert_eq!(dbank.get_balance(&key3), 0);
+        assert_eq!(dbank.get_bank_hash_stats(), bank2.get_bank_hash_stats());
+        assert_eq!(&dbank, bank2.as_ref());
+    }
+
+    #[test]
+    fn test_extra_fields_eof() {
+        agave_logger::setup();
+        let leader_id = Pubkey::new_unique();
+        let GenesisConfigInfo { genesis_config, .. } =
+            create_genesis_config_with_leader(500, &leader_id, LAMPORTS_PER_SOL);
+
+        let (bank0, _bank_forks) =
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+        bank0.squash();
+        let mut bank = Bank::new_from_parent(bank0.clone(), *bank0.leader(), 1);
+        bank.set_block_id(Some(BlockId::default()));
+        bank.freeze();
+        bank.rc.accounts.accounts_db.add_root(bank.bank_id());
+        bank.force_flush_accounts_cache();
+
+        // Set extra fields
+        bank.fee_rate_governor.lamports_per_signature = 7000;
+        // Note that epoch_stakes already has two epoch stakes entries for epochs 0 and 1
+        // which will also be serialized to the versioned epoch stakes extra field, so add a
+        // third entry to exercise round-tripping the extra field.
+        bank.set_epoch_stakes_for_test(
+            42,
+            VersionedEpochStakes::Current {
+                stakes: EpochStakes::default(),
+                total_stake: 42,
+                node_id_to_vote_accounts: Arc::<NodeIdToVoteAccounts>::default(),
+                epoch_authorized_voters: Arc::<EpochAuthorizedVoters>::default(),
+                bls_pubkey_to_rank_map: OnceLock::new(),
+            },
+        );
+        assert_eq!(bank.epoch_stakes_map().len(), 3);
+
+        // Serialize
+        let mut buf = vec![];
+        let mut writer = Cursor::new(&mut buf);
+
+        crate::serde_snapshot::bank_to_stream(&mut std::io::BufWriter::new(&mut writer), &bank)
+            .unwrap();
+
+        // Deserialize
+        let rdr = Cursor::new(&buf[..]);
+        let mut reader = std::io::BufReader::new(&buf[rdr.position() as usize..]);
+        let mut snapshot_streams = SnapshotStreams {
+            full_snapshot_stream: &mut reader,
+            incremental_snapshot_stream: None,
+        };
+        let (_accounts_dir, dbank_paths) = get_temp_accounts_paths(4).unwrap();
+        let copied_accounts = TempDir::new().unwrap();
+        let mut dbank_accounts_db = AccountsDb::new_with_config(
+            dbank_paths,
+            ACCOUNTS_DB_CONFIG_FOR_TESTING,
+            None,
+            Arc::default(),
+        );
+        copy_append_vecs(
+            &bank.rc.accounts.accounts_db,
+            copied_accounts.path(),
+            &mut dbank_accounts_db,
+        )
+        .unwrap();
+        let (dbank, _) = crate::serde_snapshot::bank_from_streams(
+            &mut snapshot_streams,
+            dbank_accounts_db,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(bank.epoch_stakes_map(), dbank.epoch_stakes_map());
+        assert_eq!(
+            bank.fee_rate_governor.lamports_per_signature,
+            dbank.fee_rate_governor.lamports_per_signature
+        );
+    }
+
+    #[test]
+    fn test_extra_fields_full_snapshot_archive() {
+        agave_logger::setup();
+
+        let leader_id = Pubkey::new_unique();
+        let GenesisConfigInfo {
+            mut genesis_config, ..
+        } = create_genesis_config_with_leader(500, &leader_id, LAMPORTS_PER_SOL);
+        activate_all_features(&mut genesis_config);
+
+        let (bank0, _bank_forks) =
+            Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
+        let bank0_leader = *bank0.leader();
+        let mut bank = Bank::new_from_parent(bank0, bank0_leader, 1);
+        while !bank.is_complete() {
+            bank.fill_bank_with_ticks_for_tests();
+        }
+        bank.set_block_id(Some(BlockId::default()));
+
+        // Set extra field
+        bank.fee_rate_governor.lamports_per_signature = 7000;
+
+        let (_tmp_dir, accounts_dir) = create_tmp_accounts_dir_for_tests();
+        let bank_snapshots_dir = TempDir::new().unwrap();
+        let full_snapshot_archives_dir = TempDir::new().unwrap();
+        let incremental_snapshot_archives_dir = TempDir::new().unwrap();
+
+        // Serialize
+        let snapshot_config = SnapshotConfig {
+            full_snapshot_archives_dir: full_snapshot_archives_dir.path().to_path_buf(),
+            incremental_snapshot_archives_dir: incremental_snapshot_archives_dir
+                .path()
+                .to_path_buf(),
+            bank_snapshots_dir: bank_snapshots_dir.path().to_path_buf(),
+            ..SnapshotConfig::default()
+        };
+        let snapshot_archive_info =
+            snapshot_bank_utils::bank_to_full_snapshot_archive(&snapshot_config, &bank).unwrap();
+
+        // Deserialize
+        let dbank = snapshot_bank_utils::bank_from_snapshot_archives(
+            &[accounts_dir],
+            &snapshot_archive_info,
+            None,
+            &snapshot_config,
+            &genesis_config,
+            &RuntimeConfig::default(),
+            None,
+            None, // leader_for_tests
+            None,
+            false,
+            ACCOUNTS_DB_CONFIG_FOR_TESTING,
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            bank.fee_rate_governor.lamports_per_signature,
+            dbank.fee_rate_governor.lamports_per_signature
+        );
     }
 }

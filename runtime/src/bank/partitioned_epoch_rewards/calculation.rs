@@ -659,11 +659,7 @@ impl Bank {
         cached_vote_accounts: &CachedVoteAccounts<'_>,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
         new_rate_activation_epoch: Option<Epoch>,
-        delay_commission_updates: bool,
-        commission_rate_in_basis_points: bool,
-        adjust_delegations_for_rent: bool,
         ag_epoch_type: &AlpenglowEpochType,
-        custom_commission_collector: bool,
     ) -> Option<InflationRewardWithCommission> {
         // curry closure to add the contextual stake_pubkey
         let reward_calc_tracer = reward_calc_tracer.as_ref().map(|outer| {
@@ -692,47 +688,43 @@ impl Bank {
             debug!("could not find vote account {vote_pubkey} in cache");
             // Even if the vote account doesn't exist, there might still be a
             // need to adjust the stake delegation
-            if adjust_delegations_for_rent {
-                let status = stake.delegation.stake_activating_and_deactivating_v2(
-                    rewarded_epoch,
-                    stake_history,
-                    new_rate_activation_epoch,
+            let status = stake.delegation.stake_activating_and_deactivating_v2(
+                rewarded_epoch,
+                stake_history,
+                new_rate_activation_epoch,
+            );
+            if delegation_may_need_adjustment(
+                stake.delegation.stake,
+                stake.delegation.stake,
+                current_lamports,
+                minimum_lamports,
+                status,
+            ) {
+                debug!(
+                    "delegation for stake {stake_pubkey} may be adjusted at distribution, unless \
+                     lamports are transferred before distribution block"
                 );
-                if delegation_may_need_adjustment(
-                    stake.delegation.stake,
-                    stake.delegation.stake,
-                    current_lamports,
-                    minimum_lamports,
-                    status,
-                ) {
-                    debug!(
-                        "delegation for stake {stake_pubkey} may be adjusted at distribution, \
-                         unless lamports are transferred before distribution block"
-                    );
-                    let inflation = InflationReward {
-                        stake,
-                        stake_reward: 0,
-                        commission_bps: (!custom_commission_collector).then_some(0),
-                    };
-                    // Set `is_vote_account` to `false` in order to deliberately
-                    // fail during commission collector checks. This avoids
-                    // creating a reward entry during payout.
-                    let reward_commission = RewardCommission {
-                        commission_bps: (!custom_commission_collector).then_some(0),
-                        commission_lamports: 0,
-                        burned_lamports: 0,
-                        is_vote_account: false,
-                    };
-                    return Some(InflationRewardWithCommission {
-                        inflation,
-                        commission_pubkey: vote_pubkey,
-                        reward_commission,
-                    });
-                } else {
-                    debug!("delegation for stake {stake_pubkey} will not be adjusted");
-                    return None;
-                }
+                let inflation = InflationReward {
+                    stake,
+                    stake_reward: 0,
+                    commission_bps: None,
+                };
+                // Set `is_vote_account` to `false` in order to deliberately
+                // fail during commission collector checks. This avoids
+                // creating a reward entry during payout.
+                let reward_commission = RewardCommission {
+                    commission_bps: None,
+                    commission_lamports: 0,
+                    burned_lamports: 0,
+                    is_vote_account: false,
+                };
+                return Some(InflationRewardWithCommission {
+                    inflation,
+                    commission_pubkey: vote_pubkey,
+                    reward_commission,
+                });
             } else {
+                debug!("delegation for stake {stake_pubkey} will not be adjusted");
                 return None;
             }
         };
@@ -741,25 +733,12 @@ impl Bank {
         // Fetch the voter commission from past epochs to attempt to
         // delay the effect of commission updates by at least one
         // full epoch.
-        // When `commission_rate_in_basis_points` is true, use the new field
-        // `inflation_rewards_commission_bps`; otherwise use the legacy
-        // percentage field and convert to basis points by multiplying by 100.
-        let commission_bps = if delay_commission_updates {
-            let vote_state_for_commission = snapshot_epoch_vote_accounts
-                .and_then(|eva| eva.get(&vote_pubkey))
-                .or_else(|| rewarded_epoch_vote_accounts.and_then(|eva| eva.get(&vote_pubkey)))
-                .map(|vote_account| vote_account.vote_state_view())
-                .unwrap_or(vote_state);
-            if commission_rate_in_basis_points {
-                vote_state_for_commission.inflation_rewards_commission()
-            } else {
-                vote_state_for_commission.commission() as u16 * 100
-            }
-        } else if commission_rate_in_basis_points {
-            vote_state.inflation_rewards_commission()
-        } else {
-            vote_state.commission() as u16 * 100
-        };
+        let commission_bps = snapshot_epoch_vote_accounts
+            .and_then(|eva| eva.get(&vote_pubkey))
+            .or_else(|| rewarded_epoch_vote_accounts.and_then(|eva| eva.get(&vote_pubkey)))
+            .map(|vote_account| vote_account.vote_state_view())
+            .unwrap_or(vote_state)
+            .inflation_rewards_commission();
 
         match redeem_rewards(
             stake,
@@ -770,8 +749,6 @@ impl Bank {
                 point_value,
                 stake_history,
                 new_rate_activation_epoch,
-                commission_rate_in_basis_points,
-                adjust_delegations_for_rent,
             },
             reward_calc_tracer,
             ag_epoch_type,
@@ -782,21 +759,16 @@ impl Bank {
                 let inflation = InflationReward {
                     stake,
                     stake_reward,
-                    commission_bps: (!custom_commission_collector).then_some(commission_bps),
+                    commission_bps: None,
                 };
-                let (commission_pubkey, is_vote_account) = if custom_commission_collector {
-                    let commission_pubkey = *vote_state
-                        .inflation_rewards_collector()
-                        .unwrap_or(&vote_pubkey);
-                    (commission_pubkey, commission_pubkey == vote_pubkey)
-                } else {
-                    (vote_pubkey, true)
-                };
+                let commission_pubkey = *vote_state
+                    .inflation_rewards_collector()
+                    .unwrap_or(&vote_pubkey);
                 let reward_commission = RewardCommission {
-                    commission_bps: (!custom_commission_collector).then_some(commission_bps),
+                    commission_bps: None,
                     commission_lamports,
                     burned_lamports: 0,
-                    is_vote_account,
+                    is_vote_account: commission_pubkey == vote_pubkey,
                 };
                 Some(InflationRewardWithCommission {
                     inflation,
@@ -828,12 +800,6 @@ impl Bank {
     ) -> (RewardCommissions, StakeRewardCalculation) {
         let new_warmup_cooldown_rate_epoch = self.new_warmup_cooldown_rate_epoch();
         let feature_snapshot = self.feature_set.snapshot();
-        let delay_commission_updates = feature_snapshot.delay_commission_updates;
-        let commission_rate_in_basis_points = feature_snapshot.commission_rate_in_basis_points;
-        // Name intentionally doesn't match -- "adjust delegations for rent" is
-        // part of relaxing post-exec min balance checks.
-        let adjust_delegations_for_rent = feature_snapshot.relax_post_exec_min_balance_check;
-        let custom_commission_collector = feature_snapshot.custom_commission_collector;
         let block_revenue_sharing = feature_snapshot.block_revenue_sharing;
         let remove_inactive_stakes = feature_snapshot.remove_inactive_stakes;
 
@@ -887,11 +853,7 @@ impl Bank {
                         &cached_vote_accounts,
                         reward_calc_tracer.as_ref(),
                         new_warmup_cooldown_rate_epoch,
-                        delay_commission_updates,
-                        commission_rate_in_basis_points,
-                        adjust_delegations_for_rent,
                         ag_epoch_type,
-                        custom_commission_collector,
                     );
 
                     let (reward, maybe_reward_record) = match (block_reward, maybe_reward_record) {
@@ -1170,8 +1132,6 @@ impl Bank {
         let reserved_account_keys = &self.reserved_account_keys;
         let rent = &self.rent_collector().rent;
         let feature_snapshot = self.feature_set.snapshot();
-        let relax_post_exec_min_balance_check = feature_snapshot.relax_post_exec_min_balance_check;
-        let custom_commission_collector = feature_snapshot.custom_commission_collector;
         let block_revenue_sharing = feature_snapshot.block_revenue_sharing;
 
         let total_non_incinerator_burned_lamports = AtomicU64::new(0);
@@ -1193,27 +1153,12 @@ impl Bank {
                             },
                         )| {
                             let maybe_commission_account =
-                                self.get_account_with_fixed_root_no_cache(commission_pubkey);
-                            let mut commission_account = if custom_commission_collector {
-                                // If the account doesn't exist, the vote commission
-                                // may be enough lamports to cover rent-exemption
-                                // and properly create the commission account.
-                                maybe_commission_account.unwrap_or_else(default_system_account)
-                            } else {
-                                // Before SIMD-0232, commission accounts were always
-                                // vote accounts, which cannot be closed unless the
-                                // account hasn't voted for at least a full epoch.
-                                // This means that `maybe_commission_account` should
-                                // always exist.
-                                let Some(commission_account) = maybe_commission_account else {
-                                    debug!(
-                                        "commission account {commission_pubkey} missing at \
-                                         distribution time"
-                                    );
-                                    return None;
-                                };
-                                commission_account
-                            };
+                                self.get_account_do_not_populate_read_cache(commission_pubkey);
+                            // If the account doesn't exist, the vote commission
+                            // may be enough lamports to cover rent-exemption
+                            // and properly create the commission account.
+                            let mut commission_account =
+                                maybe_commission_account.unwrap_or_else(default_system_account);
                             if *burned_lamports != 0 {
                                 total_non_incinerator_burned_lamports
                                     .fetch_add(*burned_lamports, Relaxed);
@@ -1248,7 +1193,6 @@ impl Bank {
                                     &commission_account,
                                     reserved_account_keys,
                                     rent,
-                                    relax_post_exec_min_balance_check,
                                 ) {
                                     Ok(ExternalCollectorType::SystemAccount) => {}
                                     Ok(ExternalCollectorType::Incinerator) => {
@@ -1298,7 +1242,7 @@ impl Bank {
                                 return None;
                             }
                             let mut account =
-                                self.get_account_with_fixed_root_no_cache(vote_address)?;
+                                self.get_account_do_not_populate_read_cache(vote_address)?;
                             let maybe_stake = reward_epoch_delegated_stakes
                                 .delegated_stakes
                                 .get(vote_address);
@@ -1357,13 +1301,11 @@ mod tests {
                 RewardInfo, SlotLeader, null_tracer,
                 partitioned_epoch_rewards::{
                     EpochRewardPhase, EpochRewardStatus, PartitionedStakeRewards,
-                    StartBlockHeightAndPartitionedRewards,
                     tests::{
-                        RewardBank, SLOTS_PER_EPOCH, add_vote_and_stake_accounts,
-                        build_partitioned_stake_rewards, create_default_reward_bank,
-                        create_reward_bank, create_reward_bank_for_block_revenue_sharing,
+                        RewardBank, SLOTS_PER_EPOCH, build_partitioned_stake_rewards,
+                        create_default_reward_bank, create_reward_bank,
+                        create_reward_bank_for_block_revenue_sharing,
                         create_reward_bank_with_specific_stakes, modify_vote_state,
-                        populate_vote_accounts_with_votes,
                     },
                 },
                 tests::create_genesis_config,
@@ -1375,8 +1317,10 @@ mod tests {
             stake_utils,
             stakes::{Stakes, tests::create_staked_node_accounts},
         },
-        agave_feature_set::{FeatureSet, delay_commission_updates},
-        agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
+        agave_feature_set::FeatureSet,
+        agave_votor_messages::{
+            consensus_message::BLS_KEYPAIR_DERIVE_SEED, migration::AG_MIGRATION_EPOCH_CREDIT,
+        },
         proptest::prelude::*,
         rand::Rng,
         rayon::ThreadPoolBuilder,
@@ -1406,7 +1350,7 @@ mod tests {
         },
         solana_vote_program::vote_state::{self, create_bls_proof_of_possession},
         std::{
-            collections::{HashMap, HashSet},
+            collections::HashMap,
             sync::{Arc, RwLock, RwLockReadGuard},
         },
         test_case::{test_case, test_matrix},
@@ -1470,23 +1414,23 @@ mod tests {
             },
             credits_observed: vote_credits,
         };
-        let mut account = AccountSharedData::new(
+        let account = AccountSharedData::new_data_with_space(
             rent_exempt_reserve + non_rent_lamports,
+            &StakeStateV2::Stake(Meta::default(), stake, StakeFlags::default()),
             StakeStateV2::size_of(),
             &solana_stake_interface::program::id(),
-        );
-        account
-            .set_state(&StakeStateV2::Stake(
-                Meta::default(),
-                stake,
-                StakeFlags::default(),
-            ))
-            .unwrap();
+        )
+        .unwrap();
         let stake_account = StakeAccount::try_from(account).unwrap();
         let stake_pubkey = Pubkey::new_unique();
         let point_value = PointValue {
             rewards: 1_000_000_000,
             points: 1,
+        };
+        let reward_epoch_delegated_stakes = reward_epoch_delegated_stakes_for_tests(rewarded_epoch);
+        let ag_epoch_type = AlpenglowEpochType::Alpenglow {
+            migration_epoch: rewarded_epoch - 1,
+            reward_epoch_delegated_stakes: &reward_epoch_delegated_stakes,
         };
 
         // there are two distinct paths that can hit `delegation_may_need_adjustment()`:
@@ -1515,12 +1459,8 @@ mod tests {
                 &stake_history,
                 &cached_vote_accounts,
                 null_tracer(),
-                None,  // new_rate_activation_epoch
-                false, // delay_commission_updates
-                true,  // commission_rate_in_basis_points
-                true,  // adjust_delegations_for_rent (SIMD-0392)
-                &AlpenglowEpochType::Tower,
-                false, // custom_commission_collector
+                None, // new_rate_activation_epoch
+                &ag_epoch_type,
             );
 
             // `Some`: included in PER, `None`: excluded
@@ -1584,9 +1524,7 @@ mod tests {
 
         // load accounts to make sure they were stored correctly
         for (commission_pubkey, _, commission_account) in &entries {
-            let loaded_account = bank
-                .load_slow_with_fixed_root(&bank.ancestors, commission_pubkey)
-                .unwrap();
+            let loaded_account = bank.load(&bank.ancestors, commission_pubkey).unwrap();
             assert!(accounts_equal(&loaded_account.0, commission_account));
         }
     }
@@ -1610,67 +1548,6 @@ mod tests {
     }
 
     #[test]
-    /// Test rewards computation and partitioned rewards distribution at the epoch boundary
-    fn test_rewards_computation() {
-        agave_logger::setup();
-
-        // Delegations to get rewards (2 SOL).
-        let delegations = 100;
-        let stakes = (0..delegations).map(|_| 2_000_000_000).collect::<Vec<_>>();
-        let bank = create_reward_bank_with_specific_stakes(
-            stakes,
-            PartitionedEpochRewardsConfig::default().stake_account_stores_per_block,
-            SLOTS_PER_EPOCH,
-        )
-        .0
-        .bank;
-
-        // Calculate rewards
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let mut rewards_metrics = RewardsMetrics::default();
-        let expected_rewards = 100_000_000_000;
-
-        let stakes = bank.stakes_cache.stakes();
-        let rewarded_epoch = 0;
-        let EpochRewardCalculateParamInfo {
-            stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-        } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let calculated_rewards = bank.calculate_validator_rewards(
-            &stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-            rewarded_epoch,
-            expected_rewards,
-            &reward_epoch_delegated_stakes_for_tests(rewarded_epoch),
-            null_tracer(),
-            &thread_pool,
-            &mut rewards_metrics,
-        );
-
-        let reward_commissions = &calculated_rewards.as_ref().unwrap().reward_commissions;
-        let stake_rewards = &calculated_rewards
-            .as_ref()
-            .unwrap()
-            .stake_reward_calculation;
-
-        let total_reward_commissions: u64 = reward_commissions
-            .values()
-            .map(|rc| rc.commission_lamports)
-            .sum();
-
-        // assert that total rewards matches the sum of reward commissions and stake rewards
-        assert_eq!(
-            stake_rewards.total_stake_rewards_lamports + total_reward_commissions,
-            expected_rewards
-        );
-
-        // assert that number of stake rewards matches
-        assert_eq!(stake_rewards.stake_rewards.num_rewards(), delegations);
-    }
-
-    #[test]
     fn test_rewards_point_calculation() {
         agave_logger::setup();
 
@@ -1689,6 +1566,12 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
         } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
+        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(&bank);
+        let ag_epoch_type = AlpenglowEpochType::get(
+            &bank,
+            rewarded_epoch,
+            reward_epoch_delegated_stakes.as_ref(),
+        );
 
         let point_value = bank.calculate_reward_points_partitioned(
             &stake_history,
@@ -1696,7 +1579,7 @@ mod tests {
             &cached_vote_accounts,
             rewarded_epoch,
             expected_rewards,
-            &AlpenglowEpochType::Tower,
+            &ag_epoch_type,
             &thread_pool,
             &rewards_metrics,
         );
@@ -1704,39 +1587,6 @@ mod tests {
         assert!(point_value.is_some());
         assert_eq!(point_value.as_ref().unwrap().rewards, expected_rewards);
         assert_eq!(point_value.as_ref().unwrap().points, 8400000000000);
-    }
-
-    #[test]
-    fn test_rewards_point_calculation_empty() {
-        agave_logger::setup();
-
-        // bank with no rewards to distribute
-        let (genesis_config, _mint_keypair) = create_genesis_config(LAMPORTS_PER_SOL);
-        let bank = Bank::new_for_tests(&genesis_config);
-
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let rewards_metrics: RewardsMetrics = RewardsMetrics::default();
-        let expected_rewards = 100_000_000_000;
-        let stakes: RwLockReadGuard<Stakes<StakeAccount<Delegation>>> = bank.stakes_cache.stakes();
-        let rewarded_epoch = bank.epoch().saturating_sub(1);
-        let EpochRewardCalculateParamInfo {
-            stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-        } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-
-        let point_value = bank.calculate_reward_points_partitioned(
-            &stake_history,
-            &stake_delegations,
-            &cached_vote_accounts,
-            rewarded_epoch,
-            expected_rewards,
-            &AlpenglowEpochType::Tower,
-            &thread_pool,
-            &rewards_metrics,
-        );
-
-        assert!(point_value.is_none());
     }
 
     #[test]
@@ -1819,15 +1669,27 @@ mod tests {
     #[derive(Default)]
     struct VoteOperations {
         expect_reward: bool,
-        // Additional lamport amount to ignore in collector account, used for
-        // VAT burns in Alpenglow when the incinerator is an inflation collector
-        extra_reward_lamport_amount: Option<u64>,
         // ops to perform before epoch ends
         create_with_balance: Option<u64>,
         delegate_stake_amount: Option<u64>,
         new_commission: Option<u8>,
         earned_credits: Option<u64>,
         new_inflation_rewards_collector: Option<Pubkey>,
+    }
+
+    fn vote_account_balance_for_tests() -> u64 {
+        genesis_utils::minimum_vote_account_balance_for_vat(100)
+    }
+
+    fn create_epoch_operations_genesis() -> GenesisConfigInfo {
+        let mint_lamports = 1_000_000 * LAMPORTS_PER_SOL;
+        let validator_pubkey = Pubkey::new_unique();
+        let validator_stake_lamports = 42 * LAMPORTS_PER_SOL;
+        genesis_utils::create_genesis_config_with_leader(
+            mint_lamports,
+            &validator_pubkey,
+            validator_stake_lamports,
+        )
     }
 
     fn recalculate_reward_commissions_for_tests(bank: &Bank) -> RewardCommissions {
@@ -1847,6 +1709,9 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
         } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
+        let reward_epoch_delegated_stakes = RewardEpochDelegatedStakes::get(bank);
+        let ag_epoch_type =
+            AlpenglowEpochType::get(bank, rewarded_epoch, reward_epoch_delegated_stakes.as_ref());
 
         let (reward_commissions, ..) = bank.calculate_stake_rewards_and_commissions(
             &stake_history,
@@ -1854,7 +1719,7 @@ mod tests {
             cached_vote_accounts,
             rewarded_epoch,
             point_value,
-            &AlpenglowEpochType::Tower,
+            &ag_epoch_type,
             &thread_pool,
             null_tracer(),
             &mut RewardsMetrics::default(), // This is required, but not reporting anything at the moment
@@ -1883,7 +1748,6 @@ mod tests {
                     &commission_account,
                     &bank.reserved_account_keys,
                     &bank.rent_collector().rent,
-                    true,
                 )
                 .is_err()
             {
@@ -1905,11 +1769,6 @@ mod tests {
         vote_address: &Pubkey,
         activation_epoch: Epoch,
     ) -> AccountSharedData {
-        let mut stake_account = AccountSharedData::new(
-            lamports,
-            StakeStateV2::size_of(),
-            &solana_sdk_ids::stake::id(),
-        );
         let rent_exempt_reserve = lamports.saturating_sub(delegation);
 
         let meta = Meta {
@@ -1924,10 +1783,13 @@ mod tests {
             credits_observed: 0,
         };
 
-        stake_account
-            .set_state(&StakeStateV2::Stake(meta, stake, StakeFlags::empty()))
-            .expect("set_state");
-        stake_account
+        AccountSharedData::new_data_with_space(
+            lamports,
+            &StakeStateV2::Stake(meta, stake, StakeFlags::empty()),
+            StakeStateV2::size_of(),
+            &solana_sdk_ids::stake::id(),
+        )
+        .expect("set_state")
     }
 
     fn apply_epoch_operations(
@@ -1938,7 +1800,7 @@ mod tests {
         assert_eq!(bank.epoch(), op.epoch);
         for (vote_address, vote_op) in &op.vote_operations {
             if let Some(balance) = &vote_op.create_with_balance {
-                // Create a BLS pubkey so the vote account passes VAT filtering
+                // Create a BLS pubkey so the vote account passes VAT filtering.
                 let identity = Keypair::new();
                 let bls_keypair =
                     BLSKeypair::derive_from_signer(&identity, BLS_KEYPAIR_DERIVE_SEED).unwrap();
@@ -1957,9 +1819,9 @@ mod tests {
                     &identity.pubkey(),
                     &Clock::default(),
                 );
-                let mut account = solana_account::AccountSharedData::new(
+                let mut account = solana_account::AccountSharedData::new_with_data(
                     *balance,
-                    VoteStateV4::size_of(),
+                    vec![0; VoteStateV4::size_of()],
                     &solana_vote_program::id(),
                 );
                 account
@@ -1993,7 +1855,9 @@ mod tests {
                 modify_vote_state(&bank, vote_address, &|vote_state: &mut VoteStateV4| {
                     let last_credits = vote_state
                         .epoch_credits
-                        .last()
+                        .iter()
+                        .rev()
+                        .find(|entry| **entry != AG_MIGRATION_EPOCH_CREDIT)
                         .map(|(_epoch, credits, _)| *credits)
                         .unwrap_or(0);
                     vote_state.epoch_credits.push((
@@ -2001,6 +1865,20 @@ mod tests {
                         last_credits + earned_credits,
                         last_credits,
                     ));
+                    // Slot 0 is the only Tower slot in the default test genesis, so credits
+                    // synthesized there precede the migration marker. Later credits are AG.
+                    let is_migration_epoch =
+                        bank.get_alpenglow_migration_slot()
+                            .is_some_and(|migration_slot| {
+                                bank.epoch_schedule().get_epoch(migration_slot) == bank.epoch()
+                            });
+                    if is_migration_epoch
+                        && !vote_state
+                            .epoch_credits
+                            .contains(&AG_MIGRATION_EPOCH_CREDIT)
+                    {
+                        vote_state.epoch_credits.push(AG_MIGRATION_EPOCH_CREDIT);
+                    }
                 });
             }
         }
@@ -2028,7 +1906,9 @@ mod tests {
                 .read()
                 .unwrap()
                 .iter()
-                .find(|(address, _reward)| *address == collector_address)
+                .find(|(address, reward)| {
+                    *address == collector_address && reward.reward_type == RewardType::Voting
+                })
                 .map(|(_address, reward)| *reward);
 
             let prev_collector_balance = prev_bank
@@ -2038,9 +1918,37 @@ mod tests {
             let collector_balance = bank.get_balance(&collector_address);
 
             if vote_op.expect_reward {
-                let reward_lamports = collector_balance
+                let leader_schedule_epoch = prev_bank
+                    .epoch_schedule()
+                    .get_leader_schedule_epoch(bank.slot());
+                let (collector_vat_burn, vat_transferred_to_collector) =
+                    if bank.feature_set.snapshot().alpenglow
+                        && prev_bank.epoch_stakes(leader_schedule_epoch).is_none()
+                    {
+                        let vote_accounts = bank
+                            .epoch_stakes(leader_schedule_epoch)
+                            .unwrap()
+                            .stakes()
+                            .vote_accounts();
+                        let vat = bank.vat_to_burn_per_epoch();
+                        (
+                            if vote_accounts.get(&collector_address).is_some() {
+                                vat
+                            } else {
+                                0
+                            },
+                            if collector_address == incinerator::id() {
+                                vat * vote_accounts.len() as u64
+                            } else {
+                                0
+                            },
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                let reward_lamports = collector_balance + collector_vat_burn
                     - prev_collector_balance
-                    - vote_op.extra_reward_lamport_amount.unwrap_or(0);
+                    - vat_transferred_to_collector;
                 let expected_vote_reward = RewardInfo {
                     reward_type: RewardType::Voting,
                     lamports: reward_lamports as i64,
@@ -2051,8 +1959,13 @@ mod tests {
                 assert_eq!(
                     vote_reward,
                     Some(expected_vote_reward),
-                    "epoch {}: unexpected reward info",
-                    op.epoch
+                    "epoch {}: unexpected reward info; previous collector balance: {}, collector \
+                     balance: {}, collector VAT burn: {}, VAT transferred to collector: {}",
+                    op.epoch,
+                    prev_collector_balance,
+                    collector_balance,
+                    collector_vat_burn,
+                    vat_transferred_to_collector,
                 );
 
                 assert_eq!(
@@ -2081,21 +1994,13 @@ mod tests {
         bank
     }
 
-    #[test_case(true; "delay_commission_updates")]
-    #[test_case(false; "instant_commission_updates")]
-    fn test_calculate_stake_vote_rewards_new_vote_account(delay_commission_updates: bool) {
+    #[test]
+    fn test_calculate_stake_vote_rewards_new_vote_account() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
-        if !delay_commission_updates {
-            deactivate_features(&mut genesis_config, &vec![delay_commission_updates::id()]);
-        }
 
         let (bank, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
@@ -2111,7 +2016,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(1),
                         earned_credits: Some(1000),
                         delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -2163,16 +2068,11 @@ mod tests {
     fn test_calculate_stake_vote_rewards_prestaked_vote_account() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
         let (bank, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
-        assert!(bank.feature_set.snapshot().delay_commission_updates);
 
         let vote_address = Pubkey::new_unique();
         let mut bank = apply_epoch_operations(
@@ -2201,7 +2101,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(1),
                         earned_credits: Some(1000),
                         expect_reward: true,
@@ -2255,11 +2155,7 @@ mod tests {
             mut genesis_config,
             voting_keypair,
             ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
         let genesis_vote_address = voting_keypair.pubkey();
 
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -2334,11 +2230,7 @@ mod tests {
             mut genesis_config,
             voting_keypair,
             ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
         genesis_config.rent = Rent::default();
         let genesis_vote_address = voting_keypair.pubkey();
@@ -2347,7 +2239,6 @@ mod tests {
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
         let feature_snapshot = bank.feature_set.snapshot();
         assert!(feature_snapshot.remove_inactive_stakes);
-        assert!(feature_snapshot.relax_post_exec_min_balance_check);
 
         // A delegation deactivated in the epoch it was activated in never has
         // effective or activating stake. Its lamports leave no room for the
@@ -2439,16 +2330,11 @@ mod tests {
             mut genesis_config,
             voting_keypair,
             ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
         let (bank, bank_forks) =
             Bank::new_for_tests(&genesis_config).wrap_with_bank_forks_for_tests();
-        assert!(bank.feature_set.snapshot().delay_commission_updates);
 
         let genesis_vote_address = voting_keypair.pubkey();
 
@@ -2539,94 +2425,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_calculate_stake_vote_rewards() {
-        agave_logger::setup();
-
-        let expected_num_delegations = 1;
-        let RewardBank {
-            bank,
-            voters,
-            stakers,
-        } = create_default_reward_bank(expected_num_delegations, SLOTS_PER_EPOCH).0;
-
-        let vote_pubkey = voters.first().unwrap();
-        let stake_pubkey = *stakers.first().unwrap();
-        let stake_account = bank
-            .load_slow_with_fixed_root(&bank.ancestors, &stake_pubkey)
-            .unwrap()
-            .0;
-
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let mut rewards_metrics = RewardsMetrics::default();
-
-        let point_value = PointValue {
-            rewards: 100000, // lamports to split
-            points: 1000,    // over these points
-        };
-        let tracer = |_event: &RewardCalculationEvent| {};
-        let reward_calc_tracer = Some(tracer);
-        let rewarded_epoch = bank.epoch();
-        let stakes: RwLockReadGuard<Stakes<StakeAccount<Delegation>>> = bank.stakes_cache.stakes();
-        let EpochRewardCalculateParamInfo {
-            stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-        } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let (vote_rewards_accounts, stake_reward_calculation) = bank
-            .calculate_stake_rewards_and_commissions(
-                &stake_history,
-                stake_delegations,
-                cached_vote_accounts,
-                rewarded_epoch,
-                point_value,
-                &AlpenglowEpochType::Tower,
-                &thread_pool,
-                reward_calc_tracer,
-                &mut rewards_metrics,
-            );
-        drop(stakes);
-
-        let vote_account = bank
-            .load_slow_with_fixed_root(&bank.ancestors, vote_pubkey)
-            .unwrap()
-            .0;
-        let vote_state = VoteStateV4::deserialize(vote_account.data(), vote_pubkey).unwrap();
-
-        assert_eq!(vote_rewards_accounts.len(), 1);
-        let reward_commission = vote_rewards_accounts.get(vote_pubkey).unwrap();
-        let vote_rewards = 0;
-        assert_eq!(reward_commission.commission_lamports, vote_rewards);
-        assert_eq!(reward_commission.commission_bps, None);
-
-        assert_eq!(stake_reward_calculation.stake_rewards.num_rewards(), 1);
-        let expected_reward = {
-            let stake_reward = 8_400_000_000_000;
-            let stake_state: StakeStateV2 = stake_account.state().unwrap();
-            let mut stake = stake_state.stake().unwrap();
-            stake.credits_observed = vote_state.credits();
-            stake.delegation.stake += stake_reward;
-            PartitionedStakeReward {
-                stake_pubkey,
-                inflation: InflationReward {
-                    stake,
-                    stake_reward,
-                    commission_bps: None,
-                },
-                block_reward: 0,
-            }
-        };
-        assert_eq!(
-            stake_reward_calculation
-                .stake_rewards
-                .get(0)
-                .unwrap()
-                .as_ref()
-                .unwrap(),
-            &expected_reward
-        );
-    }
-
     fn compare_stake_rewards(
         expected_stake_rewards: &[PartitionedStakeRewards],
         received_stake_rewards: &[PartitionedStakeRewards],
@@ -2642,10 +2440,25 @@ mod tests {
         let expected_num_delegations = 4;
         let num_rewards_per_block = 2;
         // Distribute 4 rewards over 2 blocks
-        let (RewardBank { bank, .. }, bank_forks) = create_reward_bank(
+        let (RewardBank { bank, voters, .. }, bank_forks) = create_reward_bank(
             expected_num_delegations,
             num_rewards_per_block,
             SLOTS_PER_EPOCH,
+        );
+        // Epoch zero has no rewards in AG.
+        for voter in voters {
+            modify_vote_state(&bank, &voter, &|vote_state| {
+                let last_credits = vote_state.credits();
+                vote_state
+                    .epoch_credits
+                    .push((bank.epoch(), last_credits + 100, last_credits));
+            });
+        }
+        let bank = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
+            bank,
+            SlotLeader::default(),
+            SLOTS_PER_EPOCH * 2,
         );
         let rewarded_epoch = bank.epoch() - 1;
 
@@ -2669,7 +2482,7 @@ mod tests {
             stake_delegations,
             cached_vote_accounts,
             rewarded_epoch,
-            &reward_epoch_delegated_stakes_for_tests(rewarded_epoch),
+            &RewardEpochDelegatedStakes::get(&bank).unwrap(),
             null_tracer(),
             &thread_pool,
             &mut rewards_metrics,
@@ -2750,150 +2563,12 @@ mod tests {
     }
 
     #[test]
-    fn test_recalculate_partitioned_rewards() {
-        let expected_num_delegations = 4;
-        let num_rewards_per_block = 2;
-        // Distribute 4 rewards over 2 blocks
-        let mut stakes = vec![2_000_000_000; expected_num_delegations - 1];
-        // Add stake large enough to be affected by total-rewards discrepancy
-        stakes.push(40_000_000_000);
-        let (RewardBank { bank, .. }, _bank_forks) = create_reward_bank_with_specific_stakes(
-            stakes,
-            num_rewards_per_block,
-            SLOTS_PER_EPOCH - 1,
-        );
-        let rewarded_epoch = bank.epoch();
-
-        // Advance to next epoch boundary to update EpochStakes Kludgy because
-        // mutable Bank methods require the bank not be Arc-wrapped.
-        let new_slot = bank.slot() + 1;
-        let mut bank = Bank::new_from_parent(bank, SlotLeader::default(), new_slot);
-        let expected_starting_block_height = bank.block_height() + 1;
-
-        let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let mut rewards_metrics = RewardsMetrics::default();
-        let stakes = bank.stakes_cache.stakes();
-        let EpochRewardCalculateParamInfo {
-            stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-        } = bank.get_epoch_params_for_recalculation(rewarded_epoch, &stakes);
-        let PartitionedRewardsCalculation {
-            stake_rewards:
-                StakeRewardCalculation {
-                    stake_rewards: expected_stake_rewards,
-                    ..
-                },
-            point_value,
-            ..
-        } = bank.calculate_rewards_for_partitioning(
-            &stake_history,
-            stake_delegations,
-            cached_vote_accounts,
-            rewarded_epoch,
-            &reward_epoch_delegated_stakes_for_tests(rewarded_epoch),
-            null_tracer(),
-            &thread_pool,
-            &mut rewards_metrics,
-        );
-        drop(stakes);
-
-        bank.recalculate_partitioned_rewards_if_active(|| &thread_pool);
-        let EpochRewardStatus::Active(EpochRewardPhase::Distribution(
-            StartBlockHeightAndPartitionedRewards {
-                distribution_starting_block_height,
-                all_stake_rewards: ref recalculated_rewards,
-                ref partition_indices,
-            },
-        )) = bank.epoch_reward_status
-        else {
-            panic!("{:?} not active", bank.epoch_reward_status);
-        };
-        assert_eq!(
-            expected_starting_block_height,
-            distribution_starting_block_height
-        );
-
-        let recalculated_rewards =
-            build_partitioned_stake_rewards(recalculated_rewards, partition_indices);
-
-        let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
-        let expected_partition_indices = hash_rewards_into_partitions(
-            &expected_stake_rewards,
-            &epoch_rewards_sysvar.parent_blockhash,
-            epoch_rewards_sysvar.num_partitions as usize,
-        );
-        let expected_stake_rewards =
-            build_partitioned_stake_rewards(&expected_stake_rewards, &expected_partition_indices);
-
-        assert_eq!(expected_stake_rewards.len(), recalculated_rewards.len());
-        compare_stake_rewards(&expected_stake_rewards, &recalculated_rewards);
-
-        let sysvar = bank.get_epoch_rewards_sysvar();
-        assert_eq!(point_value.rewards, sysvar.total_rewards);
-
-        // Advance to first distribution slot (bank_forks kept in scope so parent has fork_graph)
-        let mut bank =
-            Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), SLOTS_PER_EPOCH + 1);
-
-        bank.recalculate_partitioned_rewards_if_active(|| &thread_pool);
-        let EpochRewardStatus::Active(EpochRewardPhase::Distribution(
-            StartBlockHeightAndPartitionedRewards {
-                distribution_starting_block_height,
-                all_stake_rewards: ref recalculated_rewards,
-                ref partition_indices,
-            },
-        )) = bank.epoch_reward_status
-        else {
-            panic!("{:?} not active", bank.epoch_reward_status);
-        };
-
-        // Note that recalculated rewards are **NOT** the same as expected
-        // rewards, which were calculated before any distribution. This is
-        // because "Recalculated rewards" doesn't include already distributed
-        // stake rewards. Therefore, the partition_indices are different too.
-        // However, the actual rewards for the remaining partitions should be
-        // the same. The following code use the test helper function to build
-        // the partitioned stake rewards for the remaining partitions and verify
-        // that they are the same.
-        let recalculated_rewards =
-            build_partitioned_stake_rewards(recalculated_rewards, partition_indices);
-        assert_eq!(
-            expected_starting_block_height,
-            distribution_starting_block_height
-        );
-        assert_eq!(expected_stake_rewards.len(), recalculated_rewards.len());
-        // First partition has already been distributed, so recalculation
-        // returns 0 rewards
-        assert_eq!(recalculated_rewards[0].num_rewards(), 0);
-        let epoch_rewards_sysvar = bank.get_epoch_rewards_sysvar();
-        let starting_index = (bank.block_height() + 1
-            - epoch_rewards_sysvar.distribution_starting_block_height)
-            as usize;
-        compare_stake_rewards(
-            &expected_stake_rewards[starting_index..],
-            &recalculated_rewards[starting_index..],
-        );
-
-        // Advance until reward distribution has completed.
-        let mut bank = bank;
-        for _ in 1..bank.get_epoch_rewards_sysvar().num_partitions {
-            assert!(bank.get_epoch_rewards_sysvar().active);
-            let next_slot = bank.slot() + 1;
-            bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), next_slot);
-            bank.recalculate_partitioned_rewards_if_active(|| &thread_pool);
-        }
-
-        assert_eq!(bank.epoch_reward_status, EpochRewardStatus::Inactive);
-    }
-
-    #[test]
     fn test_recalculate_alpenglow_rewards_after_partial_distribution_uses_original_denominator() {
         let stake_lamports = 2_000_000_000;
         let validator_keypairs = vec![genesis_utils::ValidatorVoteKeypairs::new_rand()];
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_alpenglow_vote_accounts(
+        } = genesis_utils::create_genesis_config_with_vote_accounts(
             1_000_000_000 * LAMPORTS_PER_SOL,
             &validator_keypairs,
             vec![stake_lamports],
@@ -3013,7 +2688,7 @@ mod tests {
         let validator_keypairs = vec![genesis_utils::ValidatorVoteKeypairs::new_rand()];
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_alpenglow_vote_accounts(
+        } = genesis_utils::create_genesis_config_with_vote_accounts(
             1_000_000_000 * LAMPORTS_PER_SOL,
             &validator_keypairs,
             vec![100 * LAMPORTS_PER_SOL],
@@ -3113,7 +2788,7 @@ mod tests {
             .pubkey();
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_alpenglow_vote_accounts(
+        } = genesis_utils::create_genesis_config_with_vote_accounts(
             1_000_000_000 * LAMPORTS_PER_SOL,
             &validator_keypairs,
             stakes,
@@ -3650,12 +3325,12 @@ mod tests {
             );
         }
 
-        // Use new_from_parent (not _with_bank_forks) - we can't insert two banks at same slot
-        let bank_fork2 = Arc::new(Bank::new_from_parent(
+        let bank_fork2 = Bank::new_from_parent_with_bank_forks(
+            bank_forks.as_ref(),
             bank.clone(),
             SlotLeader::default(),
-            next_epoch_slot,
-        ));
+            next_epoch_slot + 1,
+        );
         {
             let cache = bank_fork2.epoch_rewards_calculation_cache.lock().unwrap();
             assert!(
@@ -3663,159 +3338,6 @@ mod tests {
                 "cache should be populated"
             );
         }
-    }
-
-    fn add_voters_and_populate(
-        bank: &Bank,
-        voters: &mut HashSet<Pubkey>,
-        stakers: &mut HashSet<Pubkey>,
-        count: usize,
-        stake_lamports: u64,
-        commission: u8,
-    ) {
-        let vote_lamports = 1; // avoid getting cleaned up
-        for _ in 0..count {
-            let _ =
-                add_vote_and_stake_accounts(bank, voters, stakers, stake_lamports, vote_lamports);
-        }
-        populate_vote_accounts_with_votes(bank, voters.iter().copied(), commission);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn assert_cached_rewards(
-        bank: &Arc<Bank>,
-        expected_cache_len: usize,
-        expected_voters: &HashSet<Pubkey>,
-        expected_stakers: &HashSet<Pubkey>,
-        expected_reward_commissions: u64,
-        expected_stake_rewards: u64,
-        expected_rewards: u64,
-        expected_points: u128,
-        parent_capitalization: Option<u64>,
-    ) {
-        let cache = bank.epoch_rewards_calculation_cache.lock().unwrap();
-        assert_eq!(cache.len(), expected_cache_len);
-        let partitioned = cache.get(&bank.parent_hash()).unwrap().as_ref();
-        let reward_commissions = &partitioned.reward_commissions;
-        let StakeRewardCalculation {
-            stake_rewards,
-            total_stake_rewards_lamports,
-            ..
-        } = &partitioned.stake_rewards;
-        let point_value = &partitioned.point_value;
-        let voters: HashSet<_> = reward_commissions.keys().copied().collect();
-        let stakers: HashSet<_> = stake_rewards
-            .rewards
-            .iter()
-            .filter_map(|reward| reward.as_ref())
-            .map(|reward| reward.stake_pubkey)
-            .collect();
-        assert_eq!(expected_voters, &voters);
-        assert_eq!(expected_stakers, &stakers);
-        let total_reward_commission_lamports: u64 = reward_commissions
-            .values()
-            .map(|rc| rc.commission_lamports)
-            .sum();
-        assert_eq!(
-            total_reward_commission_lamports,
-            expected_reward_commissions
-        );
-        assert_eq!(*total_stake_rewards_lamports, expected_stake_rewards);
-        assert_eq!(point_value.rewards, expected_rewards);
-        assert_eq!(point_value.points, expected_points);
-        if let Some(parent_cap) = parent_capitalization {
-            // These boundaries also fund a new epoch stakes account.
-            assert_eq!(
-                bank.capitalization(),
-                parent_cap
-                    + expected_reward_commissions
-                    + bank.get_balance(&crate::on_chain_epoch_stakes::epoch_stakes_address(
-                        bank.epoch()
-                    ))
-            );
-        }
-    }
-
-    #[test]
-    fn test_epoch_boundary() {
-        let delegations = 100;
-        let stake_lamports = 2_000_000_000;
-        let stakes: Vec<_> = (0..delegations).map(|_| stake_lamports).collect();
-        let (
-            RewardBank {
-                bank: bank1,
-                voters,
-                stakers,
-                ..
-            },
-            _bank_forks,
-        ) = create_reward_bank_with_specific_stakes(
-            stakes,
-            PartitionedEpochRewardsConfig::default().stake_account_stores_per_block,
-            SLOTS_PER_EPOCH,
-        );
-        let mut voters: HashSet<_> = voters.into_iter().collect();
-        let mut stakers: HashSet<_> = stakers.into_iter().collect();
-
-        // The sysvar account holds the rent-exempt lamport added after
-        // reward calculation, so the bank capitalization exceeds the cached
-        // value by this amount.
-        let epoch_rewards_sysvar_balance = bank1.get_balance(&solana_sysvar::epoch_rewards::id());
-        assert_eq!(epoch_rewards_sysvar_balance, 1);
-
-        assert_cached_rewards(
-            &bank1,
-            1,                     // expected_cache_len
-            &voters,               // expected_voters
-            &stakers,              // expected_stakers
-            0,                     // expected_reward_commissions
-            499500,                // expected_stake_rewards
-            499542,                // expected_rewards
-            8_400_000_000_000u128, // expected_points
-            None,                  // parent_capitalization
-        );
-
-        add_voters_and_populate(&bank1, &mut voters, &mut stakers, 5, 5_000_000_000, 10);
-        let parent_capitalization = bank1.capitalization();
-
-        let bank2 = Arc::new(Bank::new_from_parent(
-            Arc::clone(&bank1),
-            SlotLeader::default(),
-            SLOTS_PER_EPOCH * 2,
-        ));
-
-        assert_cached_rewards(
-            &bank2,
-            2,                           // expected_cache_len
-            &voters,                     // expected_voters
-            &stakers,                    // expected_stakers
-            5555,                        // expected_reward_commissions
-            494730,                      // expected_stake_rewards
-            500313,                      // expected_rewards
-            9_450_000_000_000u128,       // expected_points
-            Some(parent_capitalization), // parent_capitalization
-        );
-
-        add_voters_and_populate(&bank2, &mut voters, &mut stakers, 10, 8_000_000_000, 10);
-        let parent_capitalization = bank2.capitalization();
-
-        let bank3 = Arc::new(Bank::new_from_parent(
-            Arc::clone(&bank2),
-            SlotLeader::default(),
-            SLOTS_PER_EPOCH * 3,
-        ));
-
-        assert_cached_rewards(
-            &bank3,
-            3,                           // expected_cache_len
-            &voters,                     // expected_voters
-            &stakers,                    // expected_stakers
-            17300,                       // expected_reward_commissions
-            485365,                      // expected_stake_rewards
-            502779,                      // expected_rewards
-            12_810_000_000_000u128,      // expected_points
-            Some(parent_capitalization), // parent_capitalization
-        );
     }
 
     #[test]
@@ -3972,11 +3494,7 @@ mod tests {
     fn test_inflation_rewards_collector() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.rent = Rent::default();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -3994,7 +3512,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(1),
                         earned_credits: Some(1000),
                         delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4008,9 +3526,8 @@ mod tests {
             // system account with lamports, success
             (
                 Pubkey::new_unique(),
-                Some(AccountSharedData::new(
+                Some(AccountSharedData::empty(
                     LAMPORTS_PER_SOL,
-                    0,
                     &solana_sdk_ids::system_program::id(),
                 )),
                 true,
@@ -4022,9 +3539,8 @@ mod tests {
             // non-rent-exempt system account with 1 lamport, success with relaxed checks
             (
                 Pubkey::new_unique(),
-                Some(AccountSharedData::new(
+                Some(AccountSharedData::empty(
                     1,
-                    0,
                     &solana_sdk_ids::system_program::id(),
                 )),
                 true,
@@ -4032,9 +3548,8 @@ mod tests {
             // invalid owner, no commission
             (
                 Pubkey::new_unique(),
-                Some(AccountSharedData::new(
+                Some(AccountSharedData::empty(
                     LAMPORTS_PER_SOL,
-                    0,
                     &Pubkey::new_unique(),
                 )),
                 false,
@@ -4073,11 +3588,7 @@ mod tests {
     fn test_inflation_rewards_collector_becomes_rent_exempt() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.rent = Rent::default();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -4095,7 +3606,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(100),
                         earned_credits: Some(1000),
                         delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4116,7 +3627,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        earned_credits: Some(1),
+                        earned_credits: Some(1_000_000),
                         expect_reward: true,
                         ..VoteOperations::default()
                     },
@@ -4129,11 +3640,7 @@ mod tests {
     fn test_repeated_inflation_rewards_collector() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.rent = Rent::default();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -4154,7 +3661,7 @@ mod tests {
                     (
                         vote1_address,
                         VoteOperations {
-                            create_with_balance: Some(LAMPORTS_PER_SOL),
+                            create_with_balance: Some(vote_account_balance_for_tests()),
                             new_commission: Some(50),
                             earned_credits: Some(1000),
                             delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4165,7 +3672,7 @@ mod tests {
                     (
                         vote2_address,
                         VoteOperations {
-                            create_with_balance: Some(LAMPORTS_PER_SOL),
+                            create_with_balance: Some(vote_account_balance_for_tests()),
                             new_commission: Some(100),
                             earned_credits: Some(1000),
                             delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4188,7 +3695,7 @@ mod tests {
                     (
                         vote1_address,
                         VoteOperations {
-                            earned_credits: Some(1),
+                            earned_credits: Some(1_000_000),
                             expect_reward: true,
                             ..VoteOperations::default()
                         },
@@ -4196,7 +3703,7 @@ mod tests {
                     (
                         vote2_address,
                         VoteOperations {
-                            earned_credits: Some(1),
+                            earned_credits: Some(1_000_000),
                             expect_reward: true,
                             ..VoteOperations::default()
                         },
@@ -4210,11 +3717,7 @@ mod tests {
     fn test_invalid_inflation_rewards_collector_burns_sysvar_rewards() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.rent = Rent::default();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -4234,7 +3737,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(100),
                         earned_credits: Some(1000),
                         delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4249,7 +3752,7 @@ mod tests {
         let invalid_collector = Pubkey::new_unique();
         bank.store_account(
             &invalid_collector,
-            &AccountSharedData::new(LAMPORTS_PER_SOL, 0, &Pubkey::new_unique()),
+            &AccountSharedData::empty(LAMPORTS_PER_SOL, &Pubkey::new_unique()),
         );
 
         // Point the vote account at the invalid collector and advance to the reward
@@ -4271,14 +3774,18 @@ mod tests {
         );
 
         let epoch_rewards = bank.get_epoch_rewards_sysvar();
+        let reward_commissions = recalculate_reward_commissions_for_tests(&bank);
+        let reward_commission = reward_commissions.get(&invalid_collector).unwrap();
+        let expected_distributed_rewards =
+            reward_commission.commission_lamports + reward_commission.burned_lamports;
 
-        // The burned commission lamports must be reflected in the epoch rewards
-        // sysvar. Since this test uses 100% commission, all calculated rewards
-        // went through the invalid collector path.
-        assert!(epoch_rewards.total_rewards > 0);
+        // The burned commission lamports must be reflected in the epoch rewards sysvar. Alpenglow
+        // tracks the full epoch budget in total rewards, while TowerBFT's total is the amount
+        // actually earned.
+        assert!(epoch_rewards.total_rewards > epoch_rewards.distributed_rewards);
         assert_eq!(
-            epoch_rewards.total_rewards,
-            epoch_rewards.distributed_rewards
+            epoch_rewards.distributed_rewards,
+            expected_distributed_rewards
         );
     }
 
@@ -4323,11 +3830,7 @@ mod tests {
     fn test_inflation_collector_becomes_vote_account_burns_rewards() {
         let GenesisConfigInfo {
             mut genesis_config, ..
-        } = genesis_utils::create_genesis_config_with_leader(
-            1_000_000 * LAMPORTS_PER_SOL,
-            &Pubkey::new_unique(),
-            42 * LAMPORTS_PER_SOL,
-        );
+        } = create_epoch_operations_genesis();
 
         genesis_config.rent = Rent::default();
         genesis_config.epoch_schedule = EpochSchedule::new(SLOTS_PER_EPOCH);
@@ -4346,7 +3849,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        create_with_balance: Some(LAMPORTS_PER_SOL),
+                        create_with_balance: Some(vote_account_balance_for_tests()),
                         new_commission: Some(100),
                         earned_credits: Some(1000),
                         delegate_stake_amount: Some(LAMPORTS_PER_SOL),
@@ -4370,7 +3873,7 @@ mod tests {
                 vote_operations: vec![(
                     vote_address,
                     VoteOperations {
-                        earned_credits: Some(1000),
+                        earned_credits: Some(1_000_000),
                         expect_reward: true,
                         ..VoteOperations::default()
                     },
@@ -4380,8 +3883,7 @@ mod tests {
         let pre_balance = bank.get_balance(&collector_into_vote_address);
         assert_ne!(pre_balance, 0);
         // Fund the converted vote account enough to pass VAT filtering.
-        let pre_balance =
-            pre_balance.max(bank.get_minimum_balance_for_rent_exemption(VoteStateV4::size_of()));
+        let pre_balance = pre_balance.max(vote_account_balance_for_tests());
 
         // Transform the collector into a vote account, see that all rewards
         // are burned for this epoch
@@ -4418,13 +3920,16 @@ mod tests {
             .read()
             .unwrap()
             .iter()
-            .find(|(address, _reward)| *address == collector_into_vote_address)
+            .find(|(address, reward)| {
+                *address == collector_into_vote_address && reward.reward_type == RewardType::Voting
+            })
             .map(|(_address, reward)| *reward)
             .unwrap();
         assert_eq!(vote_reward.lamports, 0);
 
-        let unchanged_balance = bank.get_balance(&collector_into_vote_address);
-        assert_eq!(unchanged_balance, pre_balance);
+        let balance_after_conversion = bank.get_balance(&collector_into_vote_address);
+        let vat = bank.vat_to_burn_per_epoch();
+        assert_eq!(balance_after_conversion + vat, pre_balance);
 
         // `collector_into_vote_address` receives its rewards, but `vote_address`
         // has its rewards burned
@@ -4456,7 +3961,7 @@ mod tests {
 
         // Some rewards were distributed
         let post_balance = bank.get_balance(&collector_into_vote_address);
-        assert!(post_balance > pre_balance);
+        assert!(post_balance + vat > balance_after_conversion);
 
         // They're reflected in the reported rewards
         let vote_reward = bank
@@ -4464,10 +3969,15 @@ mod tests {
             .read()
             .unwrap()
             .iter()
-            .find(|(address, _reward)| *address == collector_into_vote_address)
+            .find(|(address, reward)| {
+                *address == collector_into_vote_address && reward.reward_type == RewardType::Voting
+            })
             .map(|(_address, reward)| *reward)
             .unwrap();
-        assert_eq!(vote_reward.lamports as u64, post_balance - pre_balance);
+        assert_eq!(
+            vote_reward.lamports as u64,
+            post_balance + vat - balance_after_conversion
+        );
 
         // Some lamports were burned
         let reward_commissions = recalculate_reward_commissions_for_tests(&bank);
@@ -4510,9 +4020,9 @@ mod tests {
                 &Clock::default(),
             );
             vote_state.pending_delegator_rewards = pending_delegator_rewards;
-            let mut account = solana_account::AccountSharedData::new(
+            let mut account = solana_account::AccountSharedData::new_with_data(
                 1_000_000_000,
-                VoteStateV4::size_of(),
+                vec![0; VoteStateV4::size_of()],
                 &solana_vote_program::id(),
             );
             account
@@ -4705,7 +4215,7 @@ mod tests {
 
         // check all vote accounts were swept
         for vote_address in voters.iter() {
-            let vote_account = bank.get_account_with_fixed_root(vote_address).unwrap();
+            let vote_account = bank.get_account(vote_address).unwrap();
             let vote_state_versions: VoteStateVersions = vote_account.state().unwrap();
             let VoteStateVersions::V4(vote_state) = vote_state_versions else {
                 panic!("unexpected version");

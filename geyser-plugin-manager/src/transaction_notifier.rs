@@ -1,17 +1,18 @@
 /// Module responsible for notifying plugins of transactions
 use {
-    crate::geyser_plugin_manager::GeyserPluginManager,
+    agave_geyser_plugin_host::GeyserPluginHost,
     agave_geyser_plugin_interface::{
-        geyser_plugin_interface::{ReplicaTransactionInfoV4, ReplicaTransactionInfoVersions},
+        geyser_plugin_interface::{ReplicaTransactionInfoV5, ReplicaTransactionInfoVersions},
         transaction_status_meta as mirror,
     },
     arc_swap::ArcSwap,
     log::*,
     smallvec::SmallVec,
     solana_account_decoder_client_types::token::UiTokenAmount,
-    solana_clock::{BankId, Slot},
+    solana_clock::Slot,
     solana_hash::Hash,
     solana_rpc::transaction_notifier_interface::TransactionNotifier,
+    solana_runtime::bank::BankId,
     solana_signature::Signature,
     solana_transaction::versioned::VersionedTransaction,
     solana_transaction_context::transaction::TransactionReturnData,
@@ -24,9 +25,9 @@ use {
 /// This implementation of TransactionNotifier is passed to the rpc's TransactionStatusService
 /// at the validator startup. TransactionStatusService invokes the notify_transaction method
 /// for new transactions. The implementation in turn invokes the notify_transaction of each
-/// plugin enabled with transaction notification managed by the GeyserPluginManager.
+/// plugin enabled with transaction notification managed by the GeyserPluginHost.
 pub(crate) struct TransactionNotifierImpl {
-    plugin_manager: Arc<ArcSwap<GeyserPluginManager>>,
+    plugin_manager: Arc<ArcSwap<GeyserPluginHost>>,
 }
 
 impl TransactionNotifier for TransactionNotifierImpl {
@@ -37,7 +38,6 @@ impl TransactionNotifier for TransactionNotifierImpl {
         index: usize,
         signature: &Signature,
         message_hash: &Hash,
-        is_vote: bool,
         transaction_status_meta: &TransactionStatusMeta,
         transaction: &VersionedTransaction,
     ) {
@@ -46,8 +46,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
         // Nothing below is worth doing unless some loaded plugin asked for
         // transaction notifications.
         if !plugin_manager
-            .plugins
-            .iter()
+            .plugins()
             .any(|plugin| plugin.transaction_notifications_enabled())
         {
             return;
@@ -70,6 +69,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
             return_data,
             compute_units_consumed,
             cost_units,
+            loaded_accounts_data_size: _,
         } = transaction_status_meta;
 
         // Scratch storage owned by this call; only slices into it cross the
@@ -154,23 +154,22 @@ impl TransactionNotifier for TransactionNotifierImpl {
             cost_units: *cost_units,
         };
 
-        let transaction_log_info = ReplicaTransactionInfoV4 {
+        let transaction_log_info = ReplicaTransactionInfoV5 {
             index,
             message_hash,
             signature,
-            is_vote,
             transaction,
             transaction_status_meta: &transaction_status_meta,
         };
 
-        for plugin in plugin_manager.plugins.iter() {
+        for plugin in plugin_manager.plugins() {
             if !plugin.transaction_notifications_enabled() {
                 continue;
             }
             match plugin.notify_transaction_for_bank(
-                ReplicaTransactionInfoVersions::V0_0_4(&transaction_log_info),
+                ReplicaTransactionInfoVersions::V0_0_5(&transaction_log_info),
                 slot,
-                bank_id,
+                bank_id.into(),
             ) {
                 Err(err) => {
                     error!(
@@ -191,7 +190,7 @@ impl TransactionNotifier for TransactionNotifierImpl {
 }
 
 impl TransactionNotifierImpl {
-    pub fn new(plugin_manager: Arc<ArcSwap<GeyserPluginManager>>) -> Self {
+    pub fn new(plugin_manager: Arc<ArcSwap<GeyserPluginHost>>) -> Self {
         Self { plugin_manager }
     }
 }
@@ -258,7 +257,7 @@ fn convert_reward(reward: &Reward) -> mirror::Reward<'_> {
 mod tests {
     use {
         super::*,
-        crate::geyser_plugin_manager::{GeyserPluginManager, LoadedGeyserPlugin},
+        agave_geyser_plugin_host::{GeyserPluginHost, LoadedGeyserPlugin},
         agave_geyser_plugin_interface::geyser_plugin_interface::{GeyserPlugin, Result},
         libloading::Library,
         solana_message::{compiled_instruction::CompiledInstruction, v0::LoadedAddresses},
@@ -348,18 +347,14 @@ mod tests {
             &self,
             transaction_info: ReplicaTransactionInfoVersions,
             slot: Slot,
-            bank_id: BankId,
+            bank_id: u64,
         ) -> Result<()> {
-            let ReplicaTransactionInfoVersions::V0_0_4(info) = transaction_info;
+            let ReplicaTransactionInfoVersions::V0_0_5(info) = transaction_info else {
+                panic!("expected the payload without the vote flag");
+            };
             self.captured.lock().unwrap().push(format!(
                 "{:?}",
-                (
-                    slot,
-                    bank_id,
-                    info.index,
-                    info.is_vote,
-                    info.transaction_status_meta
-                )
+                (slot, bank_id, info.index, info.transaction_status_meta)
             ));
             Ok(())
         }
@@ -370,19 +365,16 @@ mod tests {
         let library = libloading::os::unix::Library::this();
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap();
-        Arc::new(LoadedGeyserPlugin::new(
-            Library::from(library),
-            Box::new(plugin),
-            None,
-        ))
+        // SAFETY: This plugin is defined in the current executable and starts no background work.
+        Arc::new(unsafe { LoadedGeyserPlugin::new(Library::from(library), Box::new(plugin), None) })
     }
 
     #[test]
     fn test_notify_transaction_end_to_end() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let ignored = Arc::new(Mutex::new(Vec::new()));
-        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginManager {
-            plugins: vec![
+        let plugin_manager = Arc::new(ArcSwap::from(Arc::new(GeyserPluginHost::from_plugins(
+            vec![
                 loaded_tx_plugin(TxCapturePlugin {
                     enabled: true,
                     captured: captured.clone(),
@@ -392,7 +384,7 @@ mod tests {
                     captured: ignored.clone(),
                 }),
             ],
-        })));
+        ))));
         let notifier = TransactionNotifierImpl::new(plugin_manager);
 
         let instruction = CompiledInstruction {
@@ -444,17 +436,17 @@ mod tests {
                 data: vec![1, 2, 3],
             }),
             compute_units_consumed: Some(42),
+            loaded_accounts_data_size: Some(4096),
             cost_units: Some(7),
         };
         let transaction = VersionedTransaction::default();
 
         notifier.notify_transaction(
             42,
-            9,
+            BankId::new(9),
             3,
             &Signature::default(),
             &Hash::default(),
-            false,
             &meta,
             &transaction,
         );
@@ -512,7 +504,7 @@ mod tests {
             compute_units_consumed: Some(42),
             cost_units: Some(7),
         };
-        let expected = format!("{:?}", (42u64, 9u64, 3usize, false, &expected_meta));
+        let expected = format!("{:?}", (42u64, 9u64, 3usize, &expected_meta));
 
         assert_eq!(*captured.lock().unwrap(), vec![expected]);
         assert!(ignored.lock().unwrap().is_empty());
@@ -535,15 +527,15 @@ mod tests {
             },
             return_data: None,
             compute_units_consumed: None,
+            loaded_accounts_data_size: None,
             cost_units: None,
         };
         notifier.notify_transaction(
             43,
-            9,
+            BankId::new(9),
             0,
             &Signature::default(),
             &Hash::default(),
-            true,
             &ok_meta,
             &transaction,
         );
@@ -562,7 +554,7 @@ mod tests {
             compute_units_consumed: None,
             cost_units: None,
         };
-        let expected_ok = format!("{:?}", (43u64, 9u64, 0usize, true, &expected_ok_meta));
+        let expected_ok = format!("{:?}", (43u64, 9u64, 0usize, &expected_ok_meta));
         assert_eq!(*captured.lock().unwrap(), vec![expected_ok]);
     }
 }

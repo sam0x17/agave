@@ -19,14 +19,14 @@ use {
     crate::{
         cluster_info_metrics::GossipStats,
         contact_info::ContactInfo,
-        crds::{Crds, GossipRoute, VersionedCrdsValue},
+        crds::{Crds, GossipRoute, LOCK_CHUNK_SIZE, VersionedCrdsValue},
         crds_gossip,
         crds_gossip_error::CrdsGossipError,
         crds_value::CrdsValue,
         protocol::{Ping, PingCache},
     },
     itertools::Itertools,
-    parking_lot::RwLock,
+    parking_lot::{RwLock, RwLockReadGuard},
     rand::{
         Rng,
         distr::{Distribution, weighted::WeightedIndex},
@@ -355,24 +355,79 @@ impl CrdsGossipPull {
     }
 
     /// Create gossip responses to pull requests
-    pub(crate) fn generate_pull_responses(
+    ///
+    /// `requests` are served in the given order until `output_size_limit` runs out.
+    /// Returns pairs (destination, missing CRDS values); empty responses are omitted.
+    pub(crate) fn generate_pull_responses<'a>(
         crds: &RwLock<Crds>,
-        requests: &[PullRequest],
-        output_size_limit: usize, // Limit number of crds values returned.
+        requests: impl IntoIterator<Item = &'a PullRequest>,
+        mut output_size_limit: usize,
         now: u64,
+        // Predicate returning false if the CRDS value should be discarded.
         should_retain_crds_value: impl Fn(&CrdsValue) -> bool,
+        // False drops the request before scanning CRDS.
+        // Implementations may consume caller-owned scan budget.
         try_consume_scan_budget: impl Fn(&PullRequest, usize) -> bool,
         stats: &GossipStats,
-    ) -> Vec<Vec<CrdsValue>> {
-        Self::filter_crds_values(
-            crds,
-            requests,
-            output_size_limit,
-            now,
-            should_retain_crds_value,
-            try_consume_scan_budget,
-            stats,
-        )
+    ) -> Vec<(SocketAddr, Vec<CrdsValue>)> {
+        let msg_timeout = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS;
+        let jitter = rand::rng().random_range(0..msg_timeout / 4);
+        //skip filters from callers that are too old
+        let caller_wallclock_window =
+            now.saturating_sub(msg_timeout)..now.saturating_add(msg_timeout);
+        let mut dropped_requests = 0usize;
+        let mut total_skipped = 0usize;
+        let mut crds = crds.read();
+        let mut ret = Vec::new();
+        for (batch_index, request) in requests.into_iter().enumerate() {
+            if output_size_limit == 0 {
+                break;
+            }
+            // Let pending writers through between chunks of requests.
+            if batch_index > 0 && batch_index.is_multiple_of(LOCK_CHUNK_SIZE) {
+                RwLockReadGuard::bump(&mut crds);
+            }
+            let filter = &request.filter;
+            let caller_wallclock = request.wallclock;
+            if !caller_wallclock_window.contains(&caller_wallclock) {
+                dropped_requests += 1;
+                continue;
+            }
+            let scan_len = crds.filter_bitmask_scan_count(filter.mask, filter.mask_bits);
+            // Charge only requests that passed cheaper pre-scan checks.
+            if !try_consume_scan_budget(request, scan_len) {
+                continue;
+            }
+            let caller_wallclock = caller_wallclock.checked_add(jitter).unwrap_or(0);
+            let pred = |entry: &&VersionedCrdsValue| {
+                debug_assert!(filter.test_mask(entry.value.hash()));
+                // Skip values that are too new.
+                if entry.value.wallclock() > caller_wallclock {
+                    total_skipped += 1;
+                    false
+                } else {
+                    !filter.filter_contains(entry.value.hash())
+                        && should_retain_crds_value(&entry.value)
+                }
+            };
+            let out: Vec<_> = crds
+                .filter_bitmask(filter.mask, filter.mask_bits)
+                .filter(pred)
+                .map(|entry| entry.value.clone())
+                .take(output_size_limit)
+                .collect();
+            output_size_limit = output_size_limit.saturating_sub(out.len());
+            if !out.is_empty() {
+                ret.push((request.addr, out));
+            }
+        }
+        stats
+            .filter_crds_values_dropped_requests
+            .add_relaxed(dropped_requests as u64);
+        stats
+            .filter_crds_values_dropped_values
+            .add_relaxed(total_skipped as u64);
+        ret
     }
 
     // Checks if responses should be inserted and
@@ -385,40 +440,67 @@ impl CrdsGossipPull {
         &self,
         crds: &RwLock<Crds>,
         timeouts: &CrdsTimeouts,
-        responses: Vec<CrdsValue>,
+        mut responses: Vec<CrdsValue>,
         now: u64,
         stats: &mut ProcessPullStats,
     ) -> (Vec<CrdsValue>, Vec<CrdsValue>, Vec<Hash>) {
-        let mut active_values = vec![];
-        let mut expired_values = vec![];
-        let crds = crds.read();
-        let upsert = |response: CrdsValue| {
-            let owner = response.label().pubkey();
+        // Number of responses checked per crds read lock.
+        const RESPONSES_PER_LOCK: usize = 16;
+        enum Outcome {
+            Active,
+            Expired,
+            Failed,
+        }
+        // Classify all responses before moving any of them, so that active
+        // responses stay in place and the other outputs are allocated once
+        // with their exact sizes.
+        let mut outcomes = Vec::with_capacity(responses.len());
+        let (mut num_expired, mut num_failed) = (0, 0);
+        for chunk in responses.chunks(RESPONSES_PER_LOCK) {
             // Check if the crds value is older than the msg_timeout
-            let timeout = timeouts[&owner];
-            // Before discarding this value, check if a ContactInfo for the
-            // owner exists in the table. If it doesn't, that implies that this
-            // value can be discarded
-            if !crds.upserts(&response) {
-                Some(response)
-            } else if now <= response.wallclock().saturating_add(timeout) {
-                active_values.push(response);
-                None
-            } else if crds.get::<&ContactInfo>(owner).is_some() {
-                // Silently insert this old value without bumping record
-                // timestamps
-                expired_values.push(response);
-                None
-            } else {
-                stats.failed_timeout += 1;
-                Some(response)
+            let mut is_expired = [false; RESPONSES_PER_LOCK];
+            for (expired, response) in is_expired.iter_mut().zip(chunk) {
+                let timeout = timeouts[&response.pubkey()];
+                *expired = now > response.wallclock().saturating_add(timeout);
             }
-        };
-        let failed_inserts = responses
-            .into_iter()
-            .filter_map(upsert)
-            .map(|resp| *resp.hash())
-            .collect();
+            let crds = crds.read();
+            for (response, &expired) in chunk.iter().zip(&is_expired) {
+                let outcome = if !crds.upserts(response) {
+                    num_failed += 1;
+                    Outcome::Failed
+                } else if !expired {
+                    Outcome::Active
+                } else if crds.get::<&ContactInfo>(response.pubkey()).is_some() {
+                    // Silently insert this old value without bumping
+                    // record timestamps
+                    num_expired += 1;
+                    Outcome::Expired
+                } else {
+                    // The owner has no ContactInfo in the table, so this
+                    // expired value can be discarded.
+                    stats.failed_timeout += 1;
+                    num_failed += 1;
+                    Outcome::Failed
+                };
+                outcomes.push(outcome);
+            }
+        }
+        let mut expired_values = Vec::with_capacity(num_expired);
+        let mut failed_inserts = Vec::with_capacity(num_failed);
+        let mut response_outcomes = outcomes.iter();
+        let extracted_responses = responses.extract_if(.., |_| {
+            !matches!(response_outcomes.next(), Some(Outcome::Active))
+        });
+        let extracted_outcomes = outcomes
+            .iter()
+            .filter(|outcome| !matches!(outcome, Outcome::Active));
+        for (response, outcome) in extracted_responses.zip(extracted_outcomes) {
+            match outcome {
+                Outcome::Expired => expired_values.push(response),
+                _ => failed_inserts.push(*response.hash()),
+            }
+        }
+        let active_values = responses;
         (active_values, expired_values, failed_inserts)
     }
 
@@ -482,8 +564,6 @@ impl CrdsGossipPull {
         bloom_size: usize,
     ) -> Vec<CrdsFilter> {
         const PAR_MIN_LENGTH: usize = 512;
-        // Number of hashes scanned per crds read lock.
-        const LOCK_CHUNK_SIZE: usize = 128;
         let failed_inserts = self.failed_inserts.read();
         // crds should be locked last after self.failed_inserts.
         let (num_values, num_purged) = {
@@ -540,73 +620,6 @@ impl CrdsGossipPull {
                 });
         });
         filters.into()
-    }
-
-    /// Filter values that fail the bloom filter up to `max_bytes`.
-    fn filter_crds_values(
-        crds: &RwLock<Crds>,
-        requests: &[PullRequest],
-        mut output_size_limit: usize, // Limit number of crds values returned.
-        now: u64,
-        // Predicate returning false if the CRDS value should be discarded.
-        should_retain_crds_value: impl Fn(&CrdsValue) -> bool,
-        // False drops the request before scanning CRDS.
-        // Implementations may consume caller-owned scan budget.
-        try_consume_scan_budget: impl Fn(&PullRequest, usize) -> bool,
-        stats: &GossipStats,
-    ) -> Vec<Vec<CrdsValue>> {
-        let msg_timeout = CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS;
-        let jitter = rand::rng().random_range(0..msg_timeout / 4);
-        //skip filters from callers that are too old
-        let caller_wallclock_window =
-            now.saturating_sub(msg_timeout)..now.saturating_add(msg_timeout);
-        let mut dropped_requests = 0usize;
-        let mut total_skipped = 0usize;
-        let crds = crds.read();
-        let apply_filter = |request: &PullRequest| {
-            if output_size_limit == 0 {
-                return Vec::default();
-            }
-            let filter = &request.filter;
-            let caller_wallclock = request.wallclock;
-            if !caller_wallclock_window.contains(&caller_wallclock) {
-                dropped_requests += 1;
-                return Vec::default();
-            }
-            let scan_len = crds.filter_bitmask_scan_count(filter.mask, filter.mask_bits);
-            // Charge only requests that passed cheaper pre-scan checks.
-            if !try_consume_scan_budget(request, scan_len) {
-                return Vec::default();
-            }
-            let caller_wallclock = caller_wallclock.checked_add(jitter).unwrap_or(0);
-            let pred = |entry: &&VersionedCrdsValue| {
-                debug_assert!(filter.test_mask(entry.value.hash()));
-                // Skip values that are too new.
-                if entry.value.wallclock() > caller_wallclock {
-                    total_skipped += 1;
-                    false
-                } else {
-                    !filter.filter_contains(entry.value.hash())
-                        && should_retain_crds_value(&entry.value)
-                }
-            };
-            let out: Vec<_> = crds
-                .filter_bitmask(filter.mask, filter.mask_bits)
-                .filter(pred)
-                .map(|entry| entry.value.clone())
-                .take(output_size_limit)
-                .collect();
-            output_size_limit = output_size_limit.saturating_sub(out.len());
-            out
-        };
-        let ret: Vec<_> = requests.iter().map(apply_filter).collect();
-        stats
-            .filter_crds_values_dropped_requests
-            .add_relaxed(dropped_requests as u64);
-        stats
-            .filter_crds_values_dropped_values
-            .add_relaxed(total_skipped as u64);
-        ret
     }
 
     pub(crate) fn make_timeouts<'a>(
@@ -1200,9 +1213,8 @@ pub(crate) mod tests {
             |_, _| true, // try_consume_scan_budget
             &GossipStats::default(),
         );
-        assert_eq!(rsp.len(), 2);
-        assert!(rsp[0].is_empty());
-        assert_eq!(rsp[1], vec![new]);
+        assert_eq!(rsp.len(), 1, "Stale requests must be dropped");
+        assert_eq!(rsp[0].1, vec![new], "Valid request must be served");
     }
 
     #[test]

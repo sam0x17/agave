@@ -56,8 +56,13 @@ use rand::Rng;
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample, frozen_abi};
 use {
     self::traits::{Shred as _, ShredData as _},
-    crate::shred::{merkle_tree::MerkleProofEntry, payload::PayloadMutGuard},
+    crate::shred::payload::PayloadMutGuard,
+    agave_shred_wire_format::{
+        constants::{DATA_SHREDS_PER_FEC_BLOCK, MerkleProofEntry},
+        error::ParseError,
+    },
     bitflags::bitflags,
+    bytes::BufMut,
     itertools::Either,
     num_enum::{IntoPrimitive, TryFromPrimitive},
     serde::{Deserialize, Serialize},
@@ -68,9 +73,8 @@ use {
     solana_entry::entry::{Entry, create_ticks},
     solana_hash::Hash,
     solana_pubkey::Pubkey,
-    solana_sha256_hasher::hashv,
-    solana_signature::{SIGNATURE_BYTES, Signature},
-    static_assertions::const_assert_eq,
+    solana_sha256_hasher::Hasher,
+    solana_signature::Signature,
     std::{fmt::Debug, mem::MaybeUninit, ops::Range},
     thiserror::Error,
     wincode::{
@@ -85,10 +89,10 @@ pub use {
         payload::Payload,
         stats::{ProcessShredsStats, ShredFetchStats},
     },
-    crate::shredder::{ReedSolomonCache, Shredder},
+    crate::shredder::Shredder,
 };
 #[cfg(any(test, feature = "dev-context-only-utils"))]
-use {solana_keypair::Keypair, solana_perf::packet::Packet, solana_signer::Signer};
+use {solana_keypair::Keypair, solana_signer::Signer};
 
 mod common;
 pub mod filter;
@@ -107,25 +111,6 @@ pub mod layout {
     pub use super::wire::*;
 }
 
-pub type Nonce = u32;
-const_assert_eq!(SIZE_OF_NONCE, 4);
-pub const SIZE_OF_NONCE: usize = std::mem::size_of::<Nonce>();
-
-/// The following constants are computed by hand, and hardcoded.
-/// `test_shred_constants` ensures that the values are correct.
-const SIZE_OF_COMMON_SHRED_HEADER: usize = 83;
-pub const SIZE_OF_DATA_SHRED_HEADERS: usize = 88;
-const SIZE_OF_CODING_SHRED_HEADERS: usize = 89;
-const SIZE_OF_SIGNATURE: usize = SIGNATURE_BYTES;
-
-// Shreds are uniformly split into erasure batches with a "target" number of
-// data shreds per each batch as below. The actual number of data shreds in
-// each erasure batch depends on the number of shreds obtained from serializing
-// a &[Entry].
-pub const DATA_SHREDS_PER_FEC_BLOCK: usize = 32;
-pub const CODING_SHREDS_PER_FEC_BLOCK: usize = 32;
-pub const SHREDS_PER_FEC_BLOCK: usize = DATA_SHREDS_PER_FEC_BLOCK + CODING_SHREDS_PER_FEC_BLOCK;
-
 /// An upper bound on maximum number of data shreds we can handle in a slot
 /// 32K shreds would allow ~320K peak TPS
 /// (32K shreds per slot * 4 TX per shred * 2.5 slots per sec)
@@ -135,14 +120,11 @@ pub const MAX_CODE_SHREDS_PER_SLOT: usize = DEFAULT_MAX_CODE_SHREDS_PER_SLOT as 
 pub const MAX_FEC_SETS_PER_SLOT: u32 =
     MAX_DATA_SHREDS_PER_SLOT as u32 / DATA_SHREDS_PER_FEC_BLOCK as u32;
 
-#[cfg(any(test, feature = "dev-context-only-utils"))]
-pub(crate) const OFFSET_OF_SHRED_VARIANT: usize = SIZE_OF_SIGNATURE;
-
 /// Rewrites the Merkle proof height of the serialized shred in `payload`,
 /// leaving its signature stale; the caller re-signs if the shred has to verify.
 #[cfg(any(test, feature = "dev-context-only-utils"))]
 pub fn override_proof_size(payload: &mut [u8], proof_size: u8) {
-    let byte = &mut payload[OFFSET_OF_SHRED_VARIANT];
+    let byte = &mut payload[agave_shred_wire_format::constants::OFFSET_OF_VARIANT];
     let shred_variant = ShredVariant::try_from(*byte).expect("payload holds a merkle shred");
     *byte = u8::from(match shred_variant {
         ShredVariant::MerkleCode { resigned, .. } => ShredVariant::MerkleCode {
@@ -177,13 +159,22 @@ pub const fn get_data_shred_bytes_per_batch_typical() -> u64 {
     (DATA_SHREDS_PER_FEC_BLOCK * capacity) as u64
 }
 
-// LAST_SHRED_IN_SLOT also implies DATA_COMPLETE_SHRED.
-// So it cannot be LAST_SHRED_IN_SLOT if not also DATA_COMPLETE_SHRED.
 bitflags! {
+    /// Flags carried by data shreds in [`DataShredHeader::flags`].
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
     pub struct ShredFlags:u8 {
+        /// Mask selecting the six bits that hold the *reference tick*: how many
+        /// ticks had already elapsed in the slot when the leader produced this
+        /// shred. The leader's value ranges over `[0, ticks_per_slot]` but is
+        /// clamped to 63 on the way in, see
+        /// [`ShredFlags::from_reference_tick`].
         const SHRED_TICK_REFERENCE_MASK = 0b0011_1111;
+        /// Flag marking the end of a set of shreds whose concatenated data
+        /// deserializes into a
+        /// [`BlockComponent`](solana_entry::block_component::BlockComponent).
         const DATA_COMPLETE_SHRED       = 0b0100_0000;
+        /// Flag marking the last data shred of the slot; nothing follows it.
+        /// Sets the `DATA_COMPLETE_SHRED` bit as well.
         const LAST_SHRED_IN_SLOT        = 0b1100_0000;
     }
 }
@@ -200,6 +191,11 @@ impl ShredFlags {
     /// in the event that reference_tick > SHRED_TICK_REFERENCE_MASK
     pub(crate) fn from_reference_tick(reference_tick: u8) -> Self {
         Self::from_bits_retain(Self::SHRED_TICK_REFERENCE_MASK.bits().min(reference_tick))
+    }
+
+    /// Checks that if `LAST_SHRED_IN_SLOT` is set, `DATA_COMPLETE_SHRED` is also set.
+    pub(crate) fn is_valid(self) -> bool {
+        !self.intersects(Self::LAST_SHRED_IN_SLOT) || self.contains(Self::DATA_COMPLETE_SHRED)
     }
 }
 
@@ -255,6 +251,15 @@ pub enum Error {
     EmptyIterator,
 }
 
+impl From<ParseError> for Error {
+    fn from(err: ParseError) -> Self {
+        match err {
+            ParseError::TooShort { len, expected: _ } => Self::InvalidPayloadSize(len),
+            ParseError::Read(err) => Self::WincodeRead(err),
+        }
+    }
+}
+
 #[repr(u8)]
 #[cfg_attr(
     feature = "stable-abi",
@@ -280,56 +285,184 @@ pub enum Error {
 )]
 #[wincode(tag_encoding = "u8")]
 pub enum ShredType {
+    /// Shreds containing serialized block data.
     #[wincode(tag = 0b1010_0101)]
     Data = 0b1010_0101,
+    /// Shreds containing Reed-Solomon parity over the data shreds of one
+    /// erasure batch.
     #[wincode(tag = 0b0101_1010)]
     Code = 0b0101_1010,
 }
 
+/// Shred type plus the two layout parameters needed to parse everything that
+/// follows the data buffer, packed into the single byte at
+/// [`ShredCommonHeader::shred_variant`].
+///
+/// The high 4 bits identifies the variant and the low 4 bits holds
+/// `proof_size`:
+/// ```text
+///   0b0110_????  MerkleCode
+///   0b0111_????  MerkleCode resigned
+///   0b1001_????  MerkleData
+///   0b1011_????  MerkleData resigned
+/// ```
+/// Every variant in use today is chained, i.e. the payload embeds the Merkle
+/// root of the previous erasure batch.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum ShredVariant {
-    // proof_size is the number of Merkle proof entries, and is encoded in the
-    // lowest 4 bits of the binary representation. The first 4 bits identify
-    // the shred variant:
-    //   0b0110_???? MerkleCode
-    //   0b0111_???? MerkleCode resigned
-    //   0b1001_???? MerkleData
-    //   0b1011_???? MerkleData resigned
-    MerkleCode { proof_size: u8, resigned: bool }, // 0b01??_????
-    MerkleData { proof_size: u8, resigned: bool }, // 0b10??_????
+    // 0b01??_????
+    MerkleCode {
+        /// Number of entries in this shred's Merkle proof, i.e. the height of
+        /// the erasure batch's Merkle tree, `ceil(log2(batch size))`. 6 for the
+        /// standard 32:32 batch, see [`PROOF_ENTRIES_FOR_32_32_BATCH`]. Each
+        /// entry occupies `SIZE_OF_MERKLE_PROOF_ENTRY` bytes of the payload, so
+        /// this directly determines how much room is left for data. Encoded in
+        /// the low 4 bits and therefore capped at 15.
+        proof_size: u8,
+        /// Whether the payload reserves a trailing 64 bytes for the
+        /// retransmitter's signature. Set only on the last erasure batch of a
+        /// slot; those shreds are re-signed by each node as they are forwarded
+        /// down the Turbine tree (see [`wire::resign_packet`]), on top of the
+        /// leader's signature which is left intact.
+        resigned: bool,
+    },
+    // 0b10??_????
+    MerkleData {
+        /// See [`ShredVariant::MerkleCode::proof_size`].
+        proof_size: u8,
+        /// See [`ShredVariant::MerkleCode::resigned`].
+        resigned: bool,
+    },
 }
 
-/// A common header that is present in data and code shred headers
+/// The header at the front of every shred, data and coding alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 struct ShredCommonHeader {
+    /// The leader's signature over the *Merkle root of the erasure batch*, not
+    /// over this shred alone.
+    ///
+    /// Every shred in an erasure batch therefore carries the identical
+    /// signature, which is what lets erasure-recovered shreds simply inherit
+    /// the signature of the shreds they were reconstructed from: rebuilding the
+    /// tree yields the same root, so the existing signature still verifies.
+    /// Occupies the first `SIZE_OF_SIGNATURE` bytes of the payload; everything
+    /// it commits to lies past those bytes.
     signature: Signature,
+    /// Shred type and the layout parameters (`proof_size`, `resigned`) that
+    /// determine where the Merkle root, proof and retransmitter signature sit
+    /// within the payload.
     shred_variant: ShredVariant,
+    /// The slot this shred belongs to.
     slot: Slot,
+    /// Position of this shred within its slot, counting from zero.
+    ///
+    /// Data and coding shreds are numbered by two *independent* per-slot
+    /// counters, both of which restart at zero on every slot:
+    ///
+    /// * On a data shred, `index` is its position among the slot's data shreds,
+    ///   bounded by [`MAX_DATA_SHREDS_PER_SLOT`].
+    /// * On a coding shred, `index` is its position among the slot's coding
+    ///   shreds, bounded by [`MAX_CODE_SHREDS_PER_SLOT`].
+    ///
+    /// `sanitize` rejects shreds at or above the respective bound. Because the
+    /// counters are independent, a data shred and a coding shred of the same
+    /// slot routinely share an `index`; only `(slot, index, shred_type)` — i.e.
+    /// [`ShredId`] — is unique.
     index: u32,
+    /// The cluster's shred version, derived from the genesis hash and the list
+    /// of hard forks. Nodes discard shreds whose version does not match their
+    /// own.
     version: u16,
+    /// The `index` of the *first data shred* of this shred's erasure batch.
+    ///
+    /// All shreds of a batch, coding shreds included, carry the same value, so
+    /// `(slot, fec_set_index)` identifies the batch — see [`ErasureSetId`].
+    ///
+    /// It is slot-relative and restarts on every slot: the first erasure batch
+    /// of a slot has `fec_set_index == 0`, the next `32`, and so on in steps
+    /// of [`DATA_SHREDS_PER_FEC_BLOCK`].
     fec_set_index: u32,
 }
 
-/// The data shred header has parent offset and flags
+/// The header that follows [`ShredCommonHeader`] in a data shred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 struct DataShredHeader {
+    /// How many slots back this slot's parent is: `slot - parent_slot`.
+    ///
+    /// Stored as an offset rather than an absolute slot to save space, which
+    /// caps the gap to a parent at `u16::MAX` slots; `Shredder::new` rejects
+    /// anything longer. Must be non-zero except in slot 0 — a zero offset
+    /// elsewhere would make a slot its own parent, and `parent()` returns
+    /// [`Error::InvalidParentOffset`] for it.
     parent_offset: u16,
+    /// Reference tick and the batch/slot completion markers. See [`ShredFlags`].
     #[wincode(with = "PodShredFlags")]
     flags: ShredFlags,
-    size: u16, // common shred header + data shred header + data
+    /// Number of bytes in the payload taken by the headers plus the entry data,
+    /// i.e. `Data::SIZE_OF_HEADERS + <num bytes of entry data>`.
+    ///
+    /// A slot's entries are serialized into one long byte stream, which is then
+    /// cut into contiguous chunks, one per data shred. Each chunk is written
+    /// into the shred's *data buffer*: the `ShredData::capacity(proof_size,
+    /// resigned)` bytes of the payload that follow the headers. The buffer is
+    /// fixed-size but a chunk need not fill it, so `size` records where the
+    /// chunk stops and the zero padding begins. `data()` returns exactly
+    /// `payload[Data::SIZE_OF_HEADERS..size]`.
+    ///
+    /// Note this is an offset from the start of the payload, not a length: it
+    /// includes the header bytes, which is why it is never below
+    /// `Data::SIZE_OF_HEADERS`. That lower bound is a shred carrying no
+    /// entry data at all, which is emitted to pad a short erasure batch out to
+    /// [`DATA_SHREDS_PER_FEC_BLOCK`] shreds. The upper bound is
+    /// `Data::SIZE_OF_HEADERS + capacity`; outside that range `data()`
+    /// fails with [`Error::InvalidDataSize`]. Padding past `size` is erasure
+    /// coded along with the rest of the buffer.
+    size: u16,
 }
 
-/// The coding shred header has FEC information
+/// The header that follows [`ShredCommonHeader`] in a coding shred, describing
+/// the Reed-Solomon configuration of the erasure batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 struct CodingShredHeader {
+    /// Number of data shreds in this erasure batch — the number of shards that
+    /// must be present, in any combination of data and coding, to recover the
+    /// batch. Currently always [`DATA_SHREDS_PER_FEC_BLOCK`].
     num_data_shreds: u16,
+    /// Number of coding shreds in this erasure batch, currently always
+    /// [`CODING_SHREDS_PER_FEC_BLOCK`](agave_shred_wire_format::constants::CODING_SHREDS_PER_FEC_BLOCK).
     num_coding_shreds: u16,
-    position: u16, // [0..num_coding_shreds)
+    /// This shred's position among the batch's coding shreds, in
+    /// `[0, num_coding_shreds)`. Add `num_data_shreds` to get the shred's index
+    /// into the erasure batch as a whole, since data shreds occupy the lower
+    /// range.
+    position: u16,
 }
 
+/// A single shred: one MTU-sized frame of a slot's ledger data, or the
+/// redundancy that protects such frames against packet loss.
+///
+/// Both variants hold the fully deserialized headers alongside the wire bytes
+/// they were parsed from. See the [module docs](self) for the on-wire diagrams,
+/// and [`merkle::ShredData`] / [`merkle::ShredCode`] for how the Merkle root,
+/// proof and retransmitter signature are laid out after them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shred {
+    /// A redundancy shred, computed by Reed-Solomon coding over the data shreds
+    /// of one erasure batch.
+    ///
+    /// It carries no ledger data of its own. A batch of `num_data_shreds` data
+    /// shreds is extended with `num_coding_shreds` of these (both recorded in
+    /// the coding shred's header), and *any* `num_data_shreds` of the resulting
+    /// total suffice to reconstruct the whole batch. A receiver that loses some
+    /// shreds to the network can therefore rebuild them locally instead of
+    /// asking a peer to repair them.
+    ///
+    /// The erasure crate — and so the recovery code and its errors, e.g.
+    /// `reed_solomon_erasure::Error::TooFewParityShards` — calls these *parity
+    /// shards*.
     ShredCode(merkle::ShredCode),
+    /// A shred carrying one contiguous chunk of the slot's serialized
+    /// [`Entry`]s.
     ShredData(merkle::ShredData),
 }
 
@@ -365,13 +498,18 @@ impl ShredId {
 
     pub fn seed(&self, leader: &Pubkey) -> [u8; 32] {
         let ShredId(slot, index, shred_type) = self;
-        hashv(&[
-            &slot.to_le_bytes(),
-            &u8::from(*shred_type).to_le_bytes(),
-            &index.to_le_bytes(),
-            AsRef::<[u8]>::as_ref(leader),
-        ])
-        .to_bytes()
+        // Same digest as `hashv` over the four fields, but ~20% faster: hash one
+        // fixed-size buffer through `Hasher`, whose methods are `#[inline(always)]`
+        // unlike `hash`/`hashv`. Either change alone gains only a few percent.
+        let mut bytes = [0u8; 8 + 1 + 4 + 32];
+        let mut cursor = bytes.as_mut_slice();
+        cursor.put_u64_le(*slot);
+        cursor.put_u8(u8::from(*shred_type));
+        cursor.put_u32_le(*index);
+        cursor.put_slice(leader.as_ref());
+        let mut hasher = Hasher::default();
+        hasher.hash(&bytes);
+        hasher.result().to_bytes()
     }
 }
 
@@ -392,16 +530,8 @@ impl ErasureSetId {
         self.1
     }
 
-    pub(crate) fn previous_fec_set(&self) -> Option<Self> {
-        self.1
-            .checked_sub(DATA_SHREDS_PER_FEC_BLOCK as u32)
-            .map(|fec_set_index| Self::new(self.0, fec_set_index))
-    }
-
-    pub(crate) fn next_fec_set(&self) -> Option<Self> {
-        self.1
-            .checked_add(DATA_SHREDS_PER_FEC_BLOCK as u32)
-            .map(|fec_set_index| Self::new(self.0, fec_set_index))
+    pub(crate) fn data_shred_indices(&self) -> Range<u32> {
+        self.1..self.1.saturating_add(DATA_SHREDS_PER_FEC_BLOCK as u32)
     }
 
     // Storage key for ErasureMeta and MerkleRootMeta in blockstore db.
@@ -461,7 +591,9 @@ impl Shred {
     dispatch!(fn set_chained_merkle_root(&mut self, chained_merkle_root: &Hash) -> Result<(), Error>);
 
     dispatch!(pub fn retransmitter_signature_offset(&self) -> Result<usize, Error>);
+    #[cfg(test)]
     dispatch!(pub(crate) fn retransmitter_signature(&self) -> Result<Signature, Error>);
+    #[cfg(test)]
     dispatch!(fn set_retransmitter_signature(&mut self, signature: &Signature) -> Result<(), Error>);
 
     dispatch!(pub fn payload(&self) -> &Payload);
@@ -499,14 +631,6 @@ impl Shred {
         Payload: From<T>,
     {
         Self::from_payload(shred)
-    }
-
-    #[cfg(any(test, feature = "dev-context-only-utils"))]
-    pub fn copy_to_packet(&self, packet: &mut Packet) {
-        let payload = self.payload();
-        let size = payload.len();
-        packet.buffer_mut()[..size].copy_from_slice(&payload[..]);
-        packet.meta_mut().size = size;
     }
 
     /// Unique identifier for each shred.
@@ -613,14 +737,6 @@ impl Shred {
         }
     }
 
-    // Returns true if the erasure coding of the two shreds mismatch.
-    pub(crate) fn erasure_mismatch(&self, other: &Self) -> Result<bool, Error> {
-        match (self, other) {
-            (Self::ShredCode(shred), Self::ShredCode(other)) => Ok(shred.erasure_mismatch(other)),
-            _ => Err(Error::InvalidShredType),
-        }
-    }
-
     pub(crate) fn num_data_shreds(&self) -> Result<u16, Error> {
         match self {
             Self::ShredCode(shred) => Ok(shred.num_data_shreds()),
@@ -633,28 +749,6 @@ impl Shred {
             Self::ShredCode(shred) => Ok(shred.num_coding_shreds()),
             Self::ShredData(_) => Err(Error::InvalidShredType),
         }
-    }
-
-    /// Returns true if the other shred has the same ShredId, i.e. (slot, index,
-    /// shred-type), but different payload.
-    /// Retransmitter's signature is ignored when comparing payloads.
-    pub fn is_shred_duplicate(&self, other: &Shred) -> bool {
-        if self.id() != other.id() {
-            return false;
-        }
-        fn get_payload(shred: &Shred) -> &[u8] {
-            let Ok(offset) = shred.retransmitter_signature_offset() else {
-                return shred.payload();
-            };
-            // Assert that the retransmitter's signature is at the very end of
-            // the shred payload.
-            debug_assert_eq!(offset + SIZE_OF_SIGNATURE, shred.payload().len());
-            shred
-                .payload()
-                .get(..offset)
-                .unwrap_or_else(|| shred.payload())
-        }
-        get_payload(self) != get_payload(other)
     }
 
     #[inline]
@@ -798,46 +892,13 @@ pub fn max_ticks_per_n_shreds(num_shreds: u64, shred_data_size: Option<usize>) -
     max_entries_per_n_shred(&ticks[0], num_shreds, shred_data_size)
 }
 
-// This is used in the integration tests for shredding.
-#[cfg(feature = "dev-context-only-utils")]
-pub fn max_entries_per_n_shred_last_or_not(
-    entry: &Entry,
-    num_shreds: u64,
-    is_last_in_slot: bool,
-) -> u64 {
-    let vec_size = wincode::serialized_size(&vec![entry]).unwrap();
-    let entry_size = wincode::serialized_size(entry).unwrap();
-    let count_size = vec_size - entry_size;
-
-    // Default 32:32 erasure batches yields 64 shreds; log2(64) = 6.
-    if !is_last_in_slot {
-        // all shreds are unsigned
-        let shred_data_size =
-            ShredData::capacity(/*proof_size:*/ 6, /*resigned:*/ false).unwrap() as u64;
-        (shred_data_size * num_shreds - count_size) / entry_size
-    } else {
-        // The trailing FEC set(s) of the slot are signed, all others are unsigned.
-        // This assumes a single signed FEC set, which holds as long as the data
-        // fills all preceding sets exactly, as it does here.
-        let shred_data_size_unsigned =
-            ShredData::capacity(/*proof_size:*/ 6, /*resigned:*/ false).unwrap() as u64;
-        let shred_data_size_signed =
-            ShredData::capacity(/*proof_size:*/ 6, /*resigned:*/ true).unwrap() as u64;
-        let data_shreds_per_fec_block = DATA_SHREDS_PER_FEC_BLOCK as u64;
-        (shred_data_size_unsigned * (num_shreds - data_shreds_per_fec_block)
-            + shred_data_size_signed * data_shreds_per_fec_block
-            - count_size)
-            / entry_size
-    }
-}
-
 pub fn max_entries_per_n_shred(
     entry: &Entry,
     num_shreds: u64,
     shred_data_size: Option<usize>,
 ) -> u64 {
-    // Default 32:32 erasure batches yields 64 shreds; log2(64) = 6.
-    let data_buffer_size = ShredData::capacity(/*proof_size:*/ 6, /*resigned:*/ true).unwrap();
+    let resigned = false;
+    let data_buffer_size = ShredData::capacity(PROOF_ENTRIES_FOR_32_32_BATCH, resigned).unwrap();
     let shred_data_size = shred_data_size.unwrap_or(data_buffer_size) as u64;
     let vec_size = wincode::serialized_size(&vec![entry]).unwrap();
     let entry_size = wincode::serialized_size(entry).unwrap();
@@ -888,7 +949,8 @@ pub(crate) fn make_merkle_shreds_for_tests<R: Rng>(
     let mut data = vec![0u8; data_size];
     let fec_set_index = rng.random_range(0..21) * DATA_SHREDS_PER_FEC_BLOCK as u32;
     rng.fill(&mut data[..]);
-    merkle::make_shreds_from_data(
+    // Resigned shreds from older leaders must still be admitted.
+    merkle::resigned_for_tests::make_shreds_from_data(
         &Keypair::new(),
         chained_merkle_root,
         &data[..],
@@ -899,7 +961,6 @@ pub(crate) fn make_merkle_shreds_for_tests<R: Rng>(
         is_last_in_slot,
         fec_set_index, // next_shred_index
         fec_set_index, // next_code_index
-        &ReedSolomonCache::default(),
         &mut ProcessShredsStats::default(),
     )
 }
@@ -908,29 +969,20 @@ pub(crate) fn make_merkle_shreds_for_tests<R: Rng>(
 mod tests {
     use {
         super::*,
-        assert_matches::assert_matches,
+        agave_shred_wire_format::{
+            constants::{OFFSET_OF_KIND_HEADER, SIZE_OF_SIGNATURE},
+            kind::{Code, Data, ShredLayout as _},
+        },
         rand_chacha::{ChaChaRng, rand_core::SeedableRng},
         solana_keypair::keypair_from_seed,
+        solana_perf::packet::BytesPacket,
+        std::assert_matches,
         test_case::test_case,
     };
 
     pub(super) const SIZE_OF_SHRED_INDEX: usize = 4;
     pub(super) const SIZE_OF_SHRED_SLOT: usize = 8;
     pub(super) const SIZE_OF_SHRED_VARIANT: usize = 1;
-    pub(super) const SIZE_OF_VERSION: usize = 2;
-    pub(super) const SIZE_OF_FEC_SET_INDEX: usize = 4;
-    pub(super) const SIZE_OF_PARENT_OFFSET: usize = 2;
-
-    pub(super) const OFFSET_OF_SHRED_SLOT: usize = SIZE_OF_SIGNATURE + SIZE_OF_SHRED_VARIANT;
-    pub(super) const OFFSET_OF_SHRED_INDEX: usize = OFFSET_OF_SHRED_SLOT + SIZE_OF_SHRED_SLOT;
-    pub(super) const OFFSET_OF_FEC_SET_INDEX: usize =
-        OFFSET_OF_SHRED_INDEX + SIZE_OF_SHRED_INDEX + SIZE_OF_VERSION;
-    pub(super) const OFFSET_OF_NUM_DATA: usize = OFFSET_OF_FEC_SET_INDEX + SIZE_OF_FEC_SET_INDEX;
-
-    pub(super) const OFFSET_OF_PARENT_OFFSET: usize =
-        OFFSET_OF_FEC_SET_INDEX + SIZE_OF_FEC_SET_INDEX;
-    pub(super) const OFFSET_OF_SHRED_FLAGS: usize = OFFSET_OF_PARENT_OFFSET + SIZE_OF_PARENT_OFFSET;
-    pub(super) const OFFSET_OF_DATA_SIZE: usize = OFFSET_OF_SHRED_FLAGS + 1;
 
     #[test]
     fn test_shred_constants() {
@@ -956,15 +1008,15 @@ mod tests {
             position: u16::MAX,
         };
         assert_eq!(
-            SIZE_OF_COMMON_SHRED_HEADER,
+            OFFSET_OF_KIND_HEADER,
             wincode::serialized_size(&common_header).unwrap() as usize
         );
         assert_eq!(
-            SIZE_OF_CODING_SHRED_HEADERS - SIZE_OF_COMMON_SHRED_HEADER,
+            Code::SIZE_OF_HEADERS - OFFSET_OF_KIND_HEADER,
             wincode::serialized_size(&coding_shred_header).unwrap() as usize
         );
         assert_eq!(
-            SIZE_OF_DATA_SHRED_HEADERS - SIZE_OF_COMMON_SHRED_HEADER,
+            Data::SIZE_OF_HEADERS - OFFSET_OF_KIND_HEADER,
             wincode::serialized_size(&data_shred_header).unwrap() as usize
         );
         let data_shred_header_with_size = DataShredHeader {
@@ -972,7 +1024,7 @@ mod tests {
             ..data_shred_header
         };
         assert_eq!(
-            SIZE_OF_DATA_SHRED_HEADERS - SIZE_OF_COMMON_SHRED_HEADER,
+            Data::SIZE_OF_HEADERS - OFFSET_OF_KIND_HEADER,
             wincode::serialized_size(&data_shred_header_with_size).unwrap() as usize
         );
         assert_eq!(
@@ -1011,10 +1063,9 @@ mod tests {
         let keypair = Keypair::new();
         let shred = Shredder::single_shred_for_tests(10, &keypair);
         assert_matches!(shred.parent(), Ok(9));
-        let mut packet = Packet::default();
-        shred.copy_to_packet(&mut packet);
-        wire::corrupt_and_set_parent_offset(packet.buffer_mut(), 1000);
-        let shred_res = Shred::new_from_serialized_shred(packet.data(..).unwrap().to_vec());
+        let mut payload = shred.payload().to_vec();
+        wire::corrupt_and_set_parent_offset(&mut payload, 1000);
+        let shred_res = Shred::new_from_serialized_shred(payload);
         assert_matches!(
             shred_res,
             Err(Error::InvalidParentOffset {
@@ -1177,7 +1228,7 @@ mod tests {
         );
     }
 
-    fn verify_shred_layout(shred: &Shred, packet: &Packet) {
+    fn verify_shred_layout(shred: &Shred, packet: &BytesPacket) {
         let data = layout::get_shred(packet).unwrap();
         assert_eq!(data, packet.data(..).unwrap());
         assert_eq!(layout::get_slot(data), Some(shred.slot()));
@@ -1233,7 +1284,6 @@ mod tests {
         let keypair = keypair_from_seed(&seed).unwrap();
         let slot = 142076266;
         let shredder = Shredder::new(slot, slot.saturating_sub(1), 0, 42).unwrap();
-        let reed_solomon_cache = ReedSolomonCache::default();
         let mut shred = shredder
             .make_shreds_from_data_slice(
                 &keypair,
@@ -1242,7 +1292,6 @@ mod tests {
                 Hash::default(),
                 64,
                 64,
-                &reed_solomon_cache,
                 &mut ProcessShredsStats::default(),
             )
             .unwrap()
@@ -1253,9 +1302,7 @@ mod tests {
         assert!(shred.verify(&keypair.pubkey()));
         assert_matches!(shred.sanitize(), Ok(()));
         let payload = bs58::decode(PAYLOAD).into_vec().unwrap();
-        let mut packet = Packet::default();
-        packet.buffer_mut()[..payload.len()].copy_from_slice(&payload);
-        packet.meta_mut().size = payload.len();
+        let packet = BytesPacket::from_bytes(None, payload.clone());
         assert_eq!(
             shred,
             Shred::new_from_serialized_shred(payload.to_vec()).unwrap()
@@ -1297,14 +1344,24 @@ mod tests {
         let mut seed = [0u8; Keypair::SECRET_KEY_LENGTH];
         rng.fill(&mut seed[..]);
         let keypair = keypair_from_seed(&seed).unwrap();
-        let mut shred = Shredder::single_shred_for_tests(142076266, &keypair);
+        // PAYLOAD was generated by an older leader, which resigned the last FEC set.
+        let slot = 142076266;
+        let shredder = Shredder::new(slot, slot - 1, 0, 42).unwrap();
+        let is_last_in_slot = true;
+        let (mut shreds, _) = shredder.entries_to_resigned_merkle_shreds_for_tests(
+            &keypair,
+            &[],
+            is_last_in_slot,
+            Hash::default(),
+            0,
+            0,
+        );
+        let mut shred = shreds.pop().unwrap();
         shred.sign(&keypair);
         assert!(shred.verify(&keypair.pubkey()));
         assert_matches!(shred.sanitize(), Ok(()));
         let payload = bs58::decode(PAYLOAD).into_vec().unwrap();
-        let mut packet = Packet::default();
-        packet.buffer_mut()[..payload.len()].copy_from_slice(&payload);
-        packet.meta_mut().size = payload.len();
+        let packet = BytesPacket::from_bytes(None, payload.clone());
         assert_eq!(
             shred,
             Shred::new_from_serialized_shred(payload.to_vec()).unwrap()
@@ -1370,78 +1427,5 @@ mod tests {
         flags.insert(ShredFlags::LAST_SHRED_IN_SLOT);
         assert!(flags.contains(ShredFlags::DATA_COMPLETE_SHRED));
         assert!(flags.contains(ShredFlags::LAST_SHRED_IN_SLOT));
-    }
-
-    #[test_case(true)]
-    #[test_case(false)]
-    fn test_is_shred_duplicate(is_last_in_slot: bool) {
-        fn fill_retransmitter_signature<R: Rng>(
-            rng: &mut R,
-            shred: Shred,
-            is_last_in_slot: bool,
-        ) -> Shred {
-            let mut shred = shred.into_payload();
-            let mut signature = [0u8; SIGNATURE_BYTES];
-            rng.fill(&mut signature[..]);
-            let out = layout::set_retransmitter_signature(
-                &mut shred.as_mut(),
-                &Signature::from(signature),
-            );
-            if is_last_in_slot {
-                assert_matches!(out, Ok(()));
-            } else {
-                assert_matches!(out, Err(Error::InvalidShredVariant));
-            }
-            Shred::new_from_serialized_shred(shred).unwrap()
-        }
-
-        let mut rng = rand::rng();
-        let slot = 285_376_049 + rng.random_range(0..100_000);
-        let shreds: Vec<_> = make_merkle_shreds_for_tests(
-            &mut rng,
-            slot,
-            1200 * 5, // data_size
-            is_last_in_slot,
-        )
-        .unwrap()
-        .into_iter()
-        .map(|shred| fill_retransmitter_signature(&mut rng, shred, is_last_in_slot))
-        .collect();
-        {
-            let num_data_shreds = shreds.iter().filter(|shred| shred.is_data()).count();
-            let num_coding_shreds = shreds.iter().filter(|shred| shred.is_code()).count();
-            assert!(num_data_shreds > if is_last_in_slot { 31 } else { 5 });
-            assert!(num_coding_shreds > if is_last_in_slot { 31 } else { 20 });
-        }
-        // Shreds of different (slot, index, shred-type) are not duplicate.
-        // A shred is not a duplicate of itself either.
-        for shred in &shreds {
-            for other in &shreds {
-                assert!(!shred.is_shred_duplicate(other));
-            }
-        }
-        // Different retransmitter signature does not make shreds duplicate.
-        for shred in &shreds {
-            let other = fill_retransmitter_signature(&mut rng, shred.clone(), is_last_in_slot);
-            if is_last_in_slot {
-                assert_ne!(shred.payload(), other.payload());
-            }
-            assert!(!shred.is_shred_duplicate(&other));
-            assert!(!other.is_shred_duplicate(shred));
-        }
-        // Shreds of the same (slot, index, shred-type) with different payload
-        // (ignoring retransmitter signature) are duplicate.
-        for shred in &shreds {
-            let mut other = shred.payload().clone();
-            other.as_mut()[90] = other[90].wrapping_add(1);
-            let other = Shred::new_from_serialized_shred(other).unwrap();
-            assert_ne!(shred.payload(), other.payload());
-            assert_eq!(
-                layout::get_retransmitter_signature(shred.payload()).ok(),
-                layout::get_retransmitter_signature(other.payload()).ok()
-            );
-            assert!(shred.is_shred_duplicate(&other));
-            assert!(other.is_shred_duplicate(shred));
-        }
     }
 }

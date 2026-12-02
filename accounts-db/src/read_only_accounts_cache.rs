@@ -13,7 +13,7 @@ use {
     },
     solana_account::{AccountSharedData, ReadableAccount},
     solana_clock::Slot,
-    solana_measure::{measure::Measure, measure_us},
+    solana_measure::{meas_dur, measure::Measure, measure_us},
     solana_pubkey::Pubkey,
     std::{
         mem::ManuallyDrop,
@@ -54,8 +54,8 @@ pub struct ReadOnlyCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub evicts: u64,
-    pub load_us: u64,
-    pub store_us: u64,
+    pub load_ns: u64,
+    pub store_ns: u64,
     pub evict_us: u64,
     pub evict_run_count: u64,
 }
@@ -65,8 +65,8 @@ struct AtomicReadOnlyCacheStats {
     hits: AtomicU64,
     misses: AtomicU64,
     evicts: AtomicU64,
-    load_us: AtomicU64,
-    store_us: AtomicU64,
+    load_ns: AtomicU64,
+    store_ns: AtomicU64,
     evict_us: AtomicU64,
     evict_run_count: AtomicU64,
 }
@@ -166,7 +166,7 @@ impl ReadOnlyAccountsCache {
         pubkey: &Pubkey,
         valid_slot: impl FnOnce(Slot) -> bool,
     ) -> Option<(AccountSharedData, Slot)> {
-        let (found, load_us) = measure_us!({
+        let (found, load_duration) = meas_dur!({
             let mut found = None;
             if let Some(entry) = self.cache.get(pubkey)
                 && valid_slot(entry.slot)
@@ -185,7 +185,9 @@ impl ReadOnlyAccountsCache {
             }
             found
         });
-        self.stats.load_us.fetch_add(load_us, Ordering::Relaxed);
+        self.stats
+            .load_ns
+            .fetch_add(load_duration.as_nanos() as u64, Ordering::Relaxed);
         found
     }
 
@@ -224,8 +226,8 @@ impl ReadOnlyAccountsCache {
             }
         };
         update_stat(&self.data_size, old_account_size, new_account_size);
-        let store_us = measure_store.end_as_us();
-        self.stats.store_us.fetch_add(store_us, Ordering::Relaxed);
+        let store_ns = measure_store.end_as_ns();
+        self.stats.store_ns.fetch_add(store_ns, Ordering::Relaxed);
     }
 
     /// remove entry if it exists.
@@ -271,8 +273,8 @@ impl ReadOnlyAccountsCache {
         let hits = self.stats.hits.swap(0, Ordering::Relaxed);
         let misses = self.stats.misses.swap(0, Ordering::Relaxed);
         let evicts = self.stats.evicts.swap(0, Ordering::Relaxed);
-        let load_us = self.stats.load_us.swap(0, Ordering::Relaxed);
-        let store_us = self.stats.store_us.swap(0, Ordering::Relaxed);
+        let load_ns = self.stats.load_ns.swap(0, Ordering::Relaxed);
+        let store_ns = self.stats.store_ns.swap(0, Ordering::Relaxed);
         let evict_us = self.stats.evict_us.swap(0, Ordering::Relaxed);
         let evict_run_count = self.stats.evict_run_count.swap(0, Ordering::Relaxed);
 
@@ -280,8 +282,8 @@ impl ReadOnlyAccountsCache {
             hits,
             misses,
             evicts,
-            load_us,
-            store_us,
+            load_ns,
+            store_ns,
             evict_us,
             evict_run_count,
         }
@@ -387,7 +389,12 @@ impl ReadOnlyAccountsCache {
                     .choose(rng)
                     .expect("number of shards should be greater than zero");
                 let shard = shard.read();
-                for (key, entry) in shard.iter().choose_multiple(rng, remaining_samples) {
+                // Safety: iteration is done before shard is dropped (iter isn't lifetime bound to it)
+                let iter = unsafe { shard.iter() };
+                for bucket in iter.choose_multiple(rng, remaining_samples) {
+                    // Safety: element is not ZST and iteration is over read-locked view of the table,
+                    // so all buckets (pointers) are valid
+                    let (key, entry) = unsafe { bucket.as_ref() };
                     let last_update_time = entry.get().last_update_time.load(Ordering::Relaxed);
                     if last_update_time < min_update_time {
                         min_update_time = last_update_time;
@@ -591,7 +598,11 @@ mod tests {
 
         for i in 0..MAX_ENTRIES {
             let pubkey = Pubkey::new_unique();
-            let account = AccountSharedData::new(i as u64, ACCOUNT_DATA_SIZE, &Pubkey::default());
+            let account = AccountSharedData::new_with_data(
+                i as u64,
+                vec![0; ACCOUNT_DATA_SIZE],
+                &Pubkey::default(),
+            );
             cache.store(pubkey, i as Slot, account);
         }
         // we haven't exceeded the max cache size yet, so no evictions should've happened
@@ -602,7 +613,8 @@ mod tests {
         // store another account to trigger evictions
         let slot = MAX_ENTRIES as Slot;
         let pubkey = Pubkey::new_unique();
-        let account = AccountSharedData::new(42, ACCOUNT_DATA_SIZE, &Pubkey::default());
+        let account =
+            AccountSharedData::new_with_data(42, vec![0; ACCOUNT_DATA_SIZE], &Pubkey::default());
         cache.store(pubkey, slot, account);
 
         // wait for the evictor to run...
@@ -635,16 +647,20 @@ mod tests {
 
         for (i, pubkey) in pubkeys.iter().enumerate() {
             let slot = i as Slot;
-            let account = AccountSharedData::new(i as u64, ACCOUNT_DATA_SIZE, &Pubkey::default());
+            let account = AccountSharedData::new_with_data(
+                i as u64,
+                vec![0; ACCOUNT_DATA_SIZE],
+                &Pubkey::default(),
+            );
             cache.store(*pubkey, slot, account);
         }
 
         // Updating an existing entry should not change the tracked length.
         for (i, pubkey) in pubkeys.iter().enumerate() {
             let slot = i.saturating_add(1) as Slot;
-            let account = AccountSharedData::new(
+            let account = AccountSharedData::new_with_data(
                 i.saturating_add(1) as u64,
-                ACCOUNT_DATA_SIZE,
+                vec![0; ACCOUNT_DATA_SIZE],
                 &Pubkey::default(),
             );
             cache.store(*pubkey, slot, account);

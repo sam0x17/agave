@@ -18,10 +18,9 @@ use {
     },
 };
 pub use {
-    solana_packet::{Meta, PACKET_DATA_SIZE, Packet},
+    solana_packet::PACKET_DATA_SIZE,
     solana_perf::packet::{
-        BytesPacket, BytesPacketBatch, NUM_PACKETS, PACKETS_PER_BATCH, PacketBatch,
-        PacketBatchRecycler, PacketRef, PacketRefMut, RecycledPacketBatch,
+        BytesPacket, BytesPacketBatch, Meta, NUM_PACKETS, PACKETS_PER_BATCH, PacketBatch,
     },
 };
 
@@ -299,10 +298,7 @@ mod tests {
         super::{recv_from as recv_from_impl, *},
         bytes::Bytes,
         solana_net_utils::sockets::bind_to_localhost_unique,
-        std::{
-            io::{self, Write},
-            net::SocketAddr,
-        },
+        std::net::SocketAddr,
     };
 
     fn test_packet(dest: &SocketAddr, size: usize) -> BytesPacket {
@@ -310,16 +306,6 @@ mod tests {
         meta.size = size;
         meta.set_socket_addr(dest);
         BytesPacket::new(Bytes::from(vec![0u8; size]), meta)
-    }
-
-    #[test]
-    fn test_packets_set_addr() {
-        // test that the address is actually being updated
-        let send_addr: SocketAddr = "127.0.0.1:123".parse().unwrap();
-        let packets = vec![Packet::default()];
-        let mut packet_batch = RecycledPacketBatch::new(packets);
-        packet_batch.set_addr(&send_addr);
-        assert_eq!(packet_batch[0].meta().socket_addr(), send_addr);
     }
 
     fn recv_from(
@@ -373,29 +359,6 @@ mod tests {
             assert_eq!(m.meta().size, PACKET_DATA_SIZE);
             assert_eq!(m.meta().socket_addr(), saddr);
         }
-    }
-
-    #[test]
-    pub fn debug_trait() {
-        write!(io::sink(), "{:?}", Packet::default()).unwrap();
-        write!(io::sink(), "{:?}", RecycledPacketBatch::default()).unwrap();
-    }
-
-    #[test]
-    fn test_packet_partial_eq() {
-        let mut p1 = Packet::default();
-        let mut p2 = Packet::default();
-
-        p1.meta_mut().size = 1;
-        p1.buffer_mut()[0] = 0;
-
-        p2.meta_mut().size = 1;
-        p2.buffer_mut()[0] = 0;
-
-        assert!(p1 == p2);
-
-        p2.buffer_mut()[0] = 4;
-        assert!(p1 != p2);
     }
 
     #[test]

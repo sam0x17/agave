@@ -1,10 +1,9 @@
 use {
     crate::{broadcast_stage::BroadcastStage, retransmit_stage::RetransmitStage},
-    agave_feature_set::{self as feature_set},
     itertools::Either,
     lazy_lru::LruCache,
-    rand::{Rng, RngCore, SeedableRng, seq::SliceRandom},
-    rand_chacha::{ChaCha8Rng, ChaChaRng},
+    rand::{Rng, SeedableRng, seq::SliceRandom},
+    rand_chacha::ChaCha8Rng,
     solana_clock::{Epoch, Slot},
     solana_cluster_type::ClusterType,
     solana_gossip::{
@@ -17,7 +16,7 @@ use {
         weighted_shuffle::WeightedShuffle,
     },
     solana_keypair::Keypair,
-    solana_ledger::shred::{ShredId, filter::check_feature_activation_from_bank},
+    solana_ledger::shred::ShredId,
     solana_native_token::LAMPORTS_PER_SOL,
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
@@ -85,7 +84,6 @@ pub struct ClusterNodes<T> {
     index: HashMap<Pubkey, /*index:*/ usize>,
     // Shuffles by weights = stakes
     weighted_shuffle: WeightedShuffle,
-    use_cha_cha_8: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -199,46 +197,9 @@ impl<T> ClusterNodes<T> {
     }
 }
 
-/// Encapsulates the possible RNG implementations for turbine.
-/// This was implemented for the transition from ChaCha20 to ChaCha8.
-enum TurbineRng {
-    Legacy(ChaChaRng),
-    ChaCha8(ChaCha8Rng),
-}
-
-impl TurbineRng {
-    /// Create a new seeded TurbineRng of the correct implementation
-    fn new_seeded(leader: &Pubkey, shred: &ShredId, use_cha_cha_8: bool) -> Self {
-        let seed = shred.seed(leader);
-        if use_cha_cha_8 {
-            TurbineRng::ChaCha8(ChaCha8Rng::from_seed(seed))
-        } else {
-            TurbineRng::Legacy(ChaChaRng::from_seed(seed))
-        }
-    }
-}
-
-impl RngCore for TurbineRng {
-    fn next_u32(&mut self) -> u32 {
-        match self {
-            TurbineRng::Legacy(cha_cha20_rng) => cha_cha20_rng.next_u32(),
-            TurbineRng::ChaCha8(cha_cha8_rng) => cha_cha8_rng.next_u32(),
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        match self {
-            TurbineRng::Legacy(cha_cha20_rng) => cha_cha20_rng.next_u64(),
-            TurbineRng::ChaCha8(cha_cha8_rng) => cha_cha8_rng.next_u64(),
-        }
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        match self {
-            TurbineRng::Legacy(cha_cha20_rng) => cha_cha20_rng.fill_bytes(dest),
-            TurbineRng::ChaCha8(cha_cha8_rng) => cha_cha8_rng.fill_bytes(dest),
-        }
-    }
+/// Constructs Turbine RNG for a given shred and leader.
+fn turbine_rng(leader: &Pubkey, shred: &ShredId) -> ChaCha8Rng {
+    ChaCha8Rng::from_seed(shred.seed(leader))
 }
 
 impl ClusterNodes<BroadcastStage> {
@@ -246,13 +207,12 @@ impl ClusterNodes<BroadcastStage> {
         cluster_info: &ClusterInfo,
         cluster_type: ClusterType,
         stakes: &HashMap<Pubkey, u64>,
-        use_cha_cha_8: bool,
     ) -> Self {
-        new_cluster_nodes(cluster_info, cluster_type, stakes, use_cha_cha_8)
+        new_cluster_nodes(cluster_info, cluster_type, stakes)
     }
 
     pub(crate) fn get_broadcast_peer(&self, shred: &ShredId) -> Option<&ContactInfo> {
-        let mut rng = TurbineRng::new_seeded(&self.pubkey, shred, self.use_cha_cha_8);
+        let mut rng = turbine_rng(&self.pubkey, shred);
         let index = self.weighted_shuffle.first(&mut rng)?;
         self.nodes[index].contact_info()
     }
@@ -278,9 +238,10 @@ impl ClusterNodes<RetransmitStage> {
             if let Some(index) = self.index.get(slot_leader) {
                 weighted_shuffle.remove_index(*index);
             }
-            let mut rng = TurbineRng::new_seeded(slot_leader, shred, self.use_cha_cha_8);
+            let mut rng = turbine_rng(slot_leader, shred);
             let (index, peers) = get_retransmit_peers(
                 fanout,
+                self.nodes.len(),
                 |k| self.nodes[k].pubkey() == &self.pubkey,
                 weighted_shuffle.shuffle(&mut rng),
             );
@@ -296,6 +257,7 @@ impl ClusterNodes<RetransmitStage> {
 
     // Returns the parent node in the turbine broadcast tree.
     // Returns None if the node is the root of the tree or if it is not staked.
+    #[cfg(test)]
     pub(crate) fn get_retransmit_parent(
         &self,
         leader: &Pubkey,
@@ -327,7 +289,7 @@ impl ClusterNodes<RetransmitStage> {
             weighted_shuffle.remove_index(index);
         }
 
-        let mut rng = TurbineRng::new_seeded(leader, shred, self.use_cha_cha_8);
+        let mut rng = turbine_rng(leader, shred);
         // Only need shuffled nodes until this node itself.
         let nodes: Vec<_> = weighted_shuffle
             .shuffle(&mut rng)
@@ -343,7 +305,6 @@ pub fn new_cluster_nodes<T: 'static>(
     cluster_info: &ClusterInfo,
     cluster_type: ClusterType,
     stakes: &HashMap<Pubkey, u64>,
-    use_cha_cha_8: bool,
 ) -> ClusterNodes<T> {
     let self_pubkey = cluster_info.id();
     let nodes = get_nodes(cluster_info, cluster_type, stakes);
@@ -364,7 +325,6 @@ pub fn new_cluster_nodes<T: 'static>(
         index,
         weighted_shuffle,
         _phantom: PhantomData,
-        use_cha_cha_8,
     }
 }
 
@@ -500,6 +460,8 @@ fn dedup_tvu_addrs(nodes: &mut Vec<Node>) {
 // fanout + k, 2*fanout + k, ..., fanout*fanout + k
 fn get_retransmit_peers<T>(
     fanout: usize,
+    // Upper bound on the number of nodes in the shuffle.
+    num_nodes: usize,
     // Predicate fn which identifies this node in the shuffle.
     pred: impl Fn(T) -> bool,
     nodes: impl IntoIterator<Item = T>,
@@ -511,12 +473,18 @@ fn get_retransmit_peers<T>(
         // to duplicate socket/IP addresses.
         return (usize::MAX, Either::Right(std::iter::empty()));
     };
+    debug_assert!(index < num_nodes, "num_nodes should be > node's own index");
     // Node's index within its neighborhood.
     let offset = index.saturating_sub(1) % fanout;
     // First node in the neighborhood.
     let anchor = index - offset;
     let step = if index == 0 { 1 } else { fanout };
-    let peers = (anchor * fanout + offset + 1..)
+    let first = anchor * fanout + offset + 1;
+    // Children would sit past the end of the shuffle, so this node has none.
+    if first >= num_nodes {
+        return (index, Either::Right(std::iter::empty()));
+    }
+    let peers = (first..)
         .step_by(step)
         .take(fanout)
         .scan(index, move |state, k| -> Option<T> {
@@ -529,6 +497,7 @@ fn get_retransmit_peers<T>(
 
 // Returns the parent node in the turbine broadcast tree.
 // Returns None if the node is the root of the tree.
+#[cfg(test)]
 fn get_retransmit_parent<T: Copy>(
     fanout: usize,
     index: usize, // Local node's index within the nodes slice.
@@ -582,11 +551,6 @@ impl<T: 'static> ClusterNodesCache<T> {
             let cache = self.cache.read().unwrap();
             get_epoch_entry(&cache, epoch, self.ttl)
         };
-        let use_cha_cha_8 = check_feature_activation_from_bank(
-            &feature_set::switch_to_chacha8_turbine::ID,
-            shred_slot,
-            root_bank,
-        );
         // Fall back to exclusive lock if there is a cache miss or the cached
         // entry has already expired.
         let entry: Arc<OnceLock<_>> = entry.unwrap_or_else(|| {
@@ -612,12 +576,8 @@ impl<T: 'static> ClusterNodesCache<T> {
                     inc_new_counter_error!("cluster_nodes-unknown_epoch_staked_nodes", 1);
                     Arc::<HashMap<Pubkey, /*stake:*/ u64>>::default()
                 });
-            let nodes = new_cluster_nodes::<T>(
-                cluster_info,
-                root_bank.cluster_type(),
-                &epoch_staked_nodes,
-                use_cha_cha_8,
-            );
+            let nodes =
+                new_cluster_nodes::<T>(cluster_info, root_bank.cluster_type(), &epoch_staked_nodes);
             (Instant::now(), Arc::new(nodes))
         });
         nodes.clone()
@@ -724,16 +684,15 @@ mod tests {
         itertools::Itertools,
         rand::prelude::IndexedRandom as _,
         solana_hash::Hash as SolanaHash,
-        solana_ledger::shred::{ProcessShredsStats, ReedSolomonCache, Shredder},
-        std::{collections::VecDeque, fmt::Debug, hash::Hash},
+        solana_ledger::shred::{ProcessShredsStats, Shredder},
+        std::{assert_matches, collections::VecDeque, fmt::Debug, hash::Hash},
         test_case::test_case,
     };
 
-    #[test_case(true /* chacha8 */)]
-    #[test_case(false /* chacha20 */)]
     /// Test that we provide a complete coverage
     /// of all the nodes with weighted shuffles
-    fn test_complete_cluster_coverage(use_cha_cha_8: bool) {
+    #[test]
+    fn test_complete_cluster_coverage() {
         let fanout = 10;
         let mut rng = rand::rng();
 
@@ -741,12 +700,8 @@ mod tests {
         let slot_leader = cluster_info.id();
 
         // create a test cluster
-        let cluster_nodes = new_cluster_nodes::<BroadcastStage>(
-            &cluster_info,
-            ClusterType::Development,
-            &stakes,
-            use_cha_cha_8,
-        );
+        let cluster_nodes =
+            new_cluster_nodes::<BroadcastStage>(&cluster_info, ClusterType::Development, &stakes);
 
         let shred = Shredder::new(2, 1, 0, 0)
             .unwrap()
@@ -757,7 +712,6 @@ mod tests {
                 SolanaHash::default(),
                 0,
                 0,
-                &ReedSolomonCache::default(),
                 &mut ProcessShredsStats::default(),
             )
             .0
@@ -765,7 +719,7 @@ mod tests {
             .unwrap();
 
         let mut weighted_shuffle = cluster_nodes.weighted_shuffle.clone();
-        let mut chacha_rng = TurbineRng::new_seeded(&slot_leader, &shred.id(), use_cha_cha_8);
+        let mut chacha_rng = turbine_rng(&slot_leader, &shred.id());
 
         let shuffled_nodes: Vec<&Node> = weighted_shuffle
             .shuffle(&mut chacha_rng)
@@ -784,6 +738,7 @@ mod tests {
             }
             let (_, peers) = get_retransmit_peers(
                 fanout,
+                shuffled_nodes.len(),
                 |n: &Node| n.pubkey() == &addr,
                 shuffled_nodes.clone(),
             );
@@ -800,7 +755,6 @@ mod tests {
                     &cluster_info,
                     ClusterType::Development,
                     &stakes,
-                    use_cha_cha_8,
                 );
                 peer_cluster_nodes.pubkey = *peer.pubkey();
                 // check that the parent computed by the child matches actual parent.
@@ -831,12 +785,8 @@ mod tests {
             cluster_info.tvu_peers(GossipContactInfo::clone).len(),
             nodes.len() - 1
         );
-        let cluster_nodes = new_cluster_nodes::<RetransmitStage>(
-            &cluster_info,
-            ClusterType::Development,
-            &stakes,
-            false,
-        );
+        let cluster_nodes =
+            new_cluster_nodes::<RetransmitStage>(&cluster_info, ClusterType::Development, &stakes);
         // All nodes with contact-info should be in the index.
         // Staked nodes with no contact-info should be included.
         assert!(cluster_nodes.nodes.len() > nodes.len());
@@ -865,9 +815,8 @@ mod tests {
         }
     }
 
-    #[test_case(true)/*ChaCha8 */]
-    #[test_case(false)/*ChaCha20 */]
-    fn test_cluster_nodes_broadcast(use_cha_cha_8: bool) {
+    #[test]
+    fn test_cluster_nodes_broadcast() {
         let mut rng = rand::rng();
         let (nodes, stakes, cluster_info) = make_test_cluster(&mut rng, 1_000, None);
         // ClusterInfo::tvu_peers excludes the node itself.
@@ -875,12 +824,8 @@ mod tests {
             cluster_info.tvu_peers(GossipContactInfo::clone).len(),
             nodes.len() - 1
         );
-        let cluster_nodes = ClusterNodes::<BroadcastStage>::new(
-            &cluster_info,
-            ClusterType::Development,
-            &stakes,
-            use_cha_cha_8,
-        );
+        let cluster_nodes =
+            ClusterNodes::<BroadcastStage>::new(&cluster_info, ClusterType::Development, &stakes);
         // All nodes with contact-info should be in the index.
         // Excluding this node itself.
         // Staked nodes with no contact-info should be included.
@@ -929,7 +874,7 @@ mod tests {
         for (k, peers) in peers.into_iter().enumerate() {
             {
                 let (index, retransmit_peers) =
-                    get_retransmit_peers(fanout, |node| node == &nodes[k], nodes);
+                    get_retransmit_peers(fanout, nodes.len(), |node| node == &nodes[k], nodes);
                 assert_eq!(peers, retransmit_peers.copied().collect::<Vec<_>>());
                 assert_eq!(index, k);
             }
@@ -940,7 +885,8 @@ mod tests {
         }
         // Remaining nodes have no children.
         for k in offset..nodes.len() {
-            let (index, mut peers) = get_retransmit_peers(fanout, |node| node == &nodes[k], nodes);
+            let (index, mut peers) =
+                get_retransmit_peers(fanout, nodes.len(), |node| node == &nodes[k], nodes);
             assert_eq!(peers.next(), None);
             assert_eq!(index, k);
         }
@@ -1081,13 +1027,15 @@ mod tests {
         assert_eq!(get_retransmit_parent(fanout, /*index:*/ 0, &nodes), None);
         for k in 1..size {
             let parent = get_retransmit_parent(fanout, k, &nodes).unwrap();
-            let (index, mut peers) = get_retransmit_peers(fanout, |node| node == &parent, &nodes);
+            let (index, mut peers) =
+                get_retransmit_peers(fanout, nodes.len(), |node| node == &parent, &nodes);
             assert_eq!(index, cache[&parent]);
             assert_eq!(peers.find(|&&peer| peer == nodes[k]), Some(&nodes[k]));
         }
         for k in 0..size {
             let parent = Some(nodes[k]);
-            let (index, peers) = get_retransmit_peers(fanout, |node| node == &nodes[k], &nodes);
+            let (index, peers) =
+                get_retransmit_peers(fanout, nodes.len(), |node| node == &nodes[k], &nodes);
             assert_eq!(index, k);
             for peer in peers {
                 assert_eq!(get_retransmit_parent(fanout, cache[peer], &nodes), parent);

@@ -23,6 +23,7 @@ use {
         },
         shred_fetch_stage::SHRED_FETCH_CHANNEL_SIZE,
     },
+    agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
     agave_votor::{
         common::DELTA,
         event::{RepairEvent, RepairEventReceiver},
@@ -37,9 +38,8 @@ use {
     solana_ledger::{
         blockstore::{Blockstore, BlockstoreError, CompletedSlotsReceiver, SlotMeta},
         blockstore_meta::BlockLocation,
-        shred::DATA_SHREDS_PER_FEC_BLOCK,
     },
-    solana_perf::packet::{PacketBatch, PacketRef, packet_config},
+    solana_perf::packet::{BytesPacket, PacketBatch, packet_config},
     solana_pubkey::Pubkey,
     solana_runtime::bank_forks::SharableBanks,
     solana_streamer::{
@@ -303,13 +303,12 @@ impl BlockIdRepairService {
             .name("solBlockIdRep".to_string())
             .spawn(move || {
                 info!("BlockIdRepairService started");
-                let (sharable_banks, migration_status) = {
-                    let bank_forks_r = context.repair_info.bank_forks.read().unwrap();
-                    (
-                        bank_forks_r.sharable_banks(),
-                        bank_forks_r.migration_status(),
-                    )
-                };
+                let sharable_banks = context
+                    .repair_info
+                    .bank_forks
+                    .read()
+                    .unwrap()
+                    .sharable_banks();
                 let mut state = RepairState {
                     // One day we'll actually split out the build request functionality from the full ServeRepair :'(
                     serve_repair: ServeRepair::new(
@@ -317,7 +316,6 @@ impl BlockIdRepairService {
                         sharable_banks.clone(),
                         context.repair_info.repair_whitelist.clone(),
                         Box::new(StandardRepairHandler::new(context.blockstore.clone())),
-                        migration_status,
                     ),
                     peers_cache: LruCache::new(REPAIR_PEERS_CACHE_CAPACITY),
                     outstanding_requests: OutstandingBlockIdRepairs::default(),
@@ -528,7 +526,7 @@ impl BlockIdRepairService {
     /// - Queue more repair requests or events
     fn process_block_id_repair_response(
         my_pubkey: &Pubkey,
-        packet: PacketRef<'_>,
+        packet: &BytesPacket,
         keypair: &solana_keypair::Keypair,
         block_id_repair_socket: &UdpSocket,
         state: &mut RepairState,
@@ -590,10 +588,18 @@ impl BlockIdRepairService {
 
         debug!("{my_pubkey}: Received valid response for request {request:?}");
 
-        // Remove from sent_requests since we got a response
-        state
+        // A retry sends the request again with a fresh nonce, and the nonce of the
+        // earlier attempt stays live. Only the first valid reply is processed: a
+        // reply to another attempt finds no sent_requests entry and is dropped.
+        if state
             .sent_requests
-            .remove(&OutgoingMessage::Metadata(request));
+            .remove(&OutgoingMessage::Metadata(request))
+            .is_none()
+        {
+            debug!("{my_pubkey}: Dropping reply for already answered request {request:?}");
+            state.response_stats.late_replies += 1;
+            return;
+        }
 
         let Block { slot, block_id } = request.block();
 
@@ -618,7 +624,7 @@ impl BlockIdRepairService {
                         let fec_set_index = i * DATA_SHREDS_PER_FEC_BLOCK as u32;
                         OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
                             slot,
-                            block_id: block_id.to_hash(),
+                            block_id,
                             fec_set_index,
                             fec_set_count,
                         })
@@ -836,7 +842,7 @@ impl BlockIdRepairService {
                     .push(OutgoingMessage::Metadata(
                         BlockIdRepairType::ParentAndFecSetCount {
                             slot: block.slot,
-                            block_id: block.block_id.to_hash(),
+                            block_id: block.block_id,
                         },
                     ));
                 state.requested_blocks.insert(block);
@@ -1052,16 +1058,15 @@ mod tests {
     use {
         super::*,
         crate::repair::request_response::RequestResponse as _,
+        agave_shred_wire_format::constants::SIZE_OF_MERKLE_PROOF_ENTRY,
         solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo, ping_pong::Ping},
         solana_hash::Hash,
         solana_keypair::{Keypair, Signer},
         solana_ledger::{
-            blockstore::Blockstore,
-            get_tmp_ledger_path_auto_delete,
-            shred::merkle_tree::{MerkleTree, SIZE_OF_MERKLE_PROOF_ENTRY},
+            blockstore::Blockstore, get_tmp_ledger_path_auto_delete, shred::merkle_tree::MerkleTree,
         },
         solana_net_utils::SocketAddrSpace,
-        solana_perf::packet::Packet,
+        solana_perf::packet::BytesPacket,
         solana_runtime::{bank::Bank, bank_forks::BankForks, genesis_utils::create_genesis_config},
         solana_sha256_hasher::hashv,
         std::sync::RwLock,
@@ -1092,11 +1097,8 @@ mod tests {
     }
 
     /// Create a packet from serialized data
-    fn make_packet(data: &[u8]) -> Packet {
-        let mut packet = Packet::default();
-        packet.buffer_mut()[..data.len()].copy_from_slice(data);
-        packet.meta_mut().size = data.len();
-        packet
+    fn make_packet(data: &[u8]) -> BytesPacket {
+        BytesPacket::from_bytes(None, data.to_vec())
     }
 
     fn new_test_cluster_info() -> ClusterInfo {
@@ -1294,7 +1296,7 @@ mod tests {
         // 1. Expired metadata request (ParentAndFecSetCount) - should retry
         let expired_metadata = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
             slot: 100,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
         });
         state
             .sent_requests
@@ -1303,14 +1305,14 @@ mod tests {
         // 2. Recent metadata request - should stay in sent_requests
         let recent_metadata = OutgoingMessage::Metadata(BlockIdRepairType::ParentAndFecSetCount {
             slot: 101,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
         });
         state.sent_requests.insert(recent_metadata.clone(), now);
 
         // 3. Expired metadata request (FecSetRoot) - should retry
         let expired_fec_set_root = OutgoingMessage::Metadata(BlockIdRepairType::FecSetRoot {
             slot: 102,
-            block_id: Hash::new_unique(),
+            block_id: BlockId::new_unique(),
             fec_set_index: 0,
             fec_set_count: 1,
         });
@@ -1400,6 +1402,7 @@ mod tests {
         let mut leaves = fec_set_roots.clone();
         leaves.push(parent_info_leaf);
         let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
         let parent_proof = proofs[fec_set_count_usize].clone();
 
         // Create the request that would have been sent
@@ -1426,7 +1429,7 @@ mod tests {
 
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1475,6 +1478,7 @@ mod tests {
         let mut leaves = fec_set_roots.clone();
         leaves.push(parent_info_leaf);
         let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
 
         // The FEC set root for fec_set_index=32 corresponds to leaf index 1 (32/32=1)
         let fec_set_leaf_index = fec_set_index as usize / DATA_SHREDS_PER_FEC_BLOCK;
@@ -1509,7 +1513,7 @@ mod tests {
 
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1539,7 +1543,7 @@ mod tests {
                             && index < fec_set_index + DATA_SHREDS_PER_FEC_BLOCK as u32
                     );
                     assert_eq!(fec_set_merkle_root, fec_set_root);
-                    assert_eq!(b.to_hash(), block_id);
+                    assert_eq!(b, block_id);
                 }
                 _ => panic!("Expected ShredForBlockId request"),
             }
@@ -1575,7 +1579,7 @@ mod tests {
 
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1587,6 +1591,67 @@ mod tests {
 
         // Verify: invalid packet stat was incremented
         assert_eq!(state.response_stats.invalid_packets, 1);
+    }
+
+    #[test]
+    fn test_process_block_id_repair_response_drops_late_reply() {
+        // A timed-out request is requeued and removed from sent_requests while it
+        // waits to be resent. The nonce of the earlier attempt stays live, so a
+        // reply to it still verifies, but it finds no sent_requests entry and is
+        // dropped: the resent request covers the repair instead.
+        let (mut state, _bank_forks) = create_test_repair_state();
+        let keypair = Keypair::new();
+        let block_id_repair_socket = test_udp_socket();
+
+        let slot = 100u64;
+        let parent_slot = 99u64;
+        let parent_block_id = Hash::new_unique();
+        let fec_set_count = 2u32;
+
+        // Create valid merkle tree for the response
+        let fec_set_roots: Vec<Hash> = (0..fec_set_count).map(|_| Hash::new_unique()).collect();
+        let parent_info_leaf = hashv(&[
+            &parent_slot.to_le_bytes(),
+            parent_block_id.as_ref(),
+            &fec_set_count.to_le_bytes(),
+        ]);
+        let mut leaves = fec_set_roots.clone();
+        leaves.push(parent_info_leaf);
+        let (block_id, proofs) = build_merkle_tree(&leaves);
+        let block_id = BlockId::from(block_id);
+        let parent_proof = proofs[usize::try_from(fec_set_count).unwrap()].clone();
+
+        // Create the request that would have been sent. It is registered in
+        // outstanding_requests but NOT tracked in sent_requests, like a request
+        // that timed out and is waiting in the queue to be resent.
+        let request = BlockIdRepairType::ParentAndFecSetCount { slot, block_id };
+        let nonce = state.outstanding_requests.add_request(request, timestamp());
+
+        // Build the response
+        let response = BlockIdRepairResponse::ParentFecSetCount {
+            fec_set_count,
+            parent_info: (parent_slot, parent_block_id),
+            parent_proof,
+        };
+
+        // Serialize and create packet
+        let data = serialize_response(&response, nonce);
+        let packet = make_packet(&data);
+
+        BlockIdRepairService::process_block_id_repair_response(
+            &Pubkey::new_unique(),
+            &packet,
+            &keypair,
+            &block_id_repair_socket,
+            &mut state,
+        );
+
+        // Verify: the reply was dropped - no events or requests generated
+        assert!(state.pending_repair_events.is_empty());
+        assert!(state.pending_repair_requests.is_empty());
+
+        // Verify: the late reply stat was incremented
+        assert_eq!(state.response_stats.late_replies, 1);
     }
 
     #[test]
@@ -1606,7 +1671,7 @@ mod tests {
 
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1645,7 +1710,7 @@ mod tests {
         packet.meta_mut().set_socket_addr(&from_addr);
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1658,7 +1723,7 @@ mod tests {
         packet.meta_mut().set_socket_addr(&from_addr);
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1684,7 +1749,7 @@ mod tests {
 
         BlockIdRepairService::process_block_id_repair_response(
             &Pubkey::new_unique(),
-            (&packet).into(),
+            &packet,
             &keypair,
             &block_id_repair_socket,
             &mut state,
@@ -1722,7 +1787,7 @@ mod tests {
                 block_id: b,
             }) => {
                 assert_eq!(s, slot);
-                assert_eq!(b, block_id.to_hash());
+                assert_eq!(b, block_id);
             }
             _ => panic!("Expected ParentAndFecSetCount request"),
         }
@@ -1797,7 +1862,7 @@ mod tests {
                 block_id: b,
             }) => {
                 assert_eq!(s, slot);
-                assert_eq!(b, requested_block_id.to_hash());
+                assert_eq!(b, requested_block_id);
             }
             _ => panic!("Expected ParentAndFecSetCount request"),
         }

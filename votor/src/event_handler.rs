@@ -20,20 +20,20 @@ use {
         },
         votor::{ExitOnDrop, SharedContext},
     },
+    agave_bls_sigverify::metric_types::ConsensusMetricsEvent,
     agave_votor_messages::{
         consensus_message::{Block, BlockId},
-        metric_types::ConsensusMetricsEvent,
         migration::MigrationStatus,
         vote::Vote,
     },
-    crossbeam_channel::select,
+    crossbeam_channel::select_biased,
     parking_lot::RwLock,
     solana_clock::Slot,
-    solana_hash::Hash,
+    solana_ledger::blockstore::FirstShredReceiver,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime::{
-        bank::{Bank, bank_hash_details},
+        bank::{Bank, BankId, bank_hash_details},
         leader_schedule_utils::{
             first_of_consecutive_leader_slots, last_of_consecutive_leader_slots, leader_slot_index,
         },
@@ -55,8 +55,8 @@ use {
 mod stats;
 
 /// Banks that have completed replay, but are yet to be voted on
-/// in the form of (block, parent block)
-pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block)>>;
+/// in the form of (block, parent block, bank id)
+pub(crate) type PendingBlocks = BTreeMap<Slot, Vec<(Block, Block, BankId)>>;
 
 /// Inputs for the event handler thread
 pub(crate) struct EventHandlerContext {
@@ -65,6 +65,7 @@ pub(crate) struct EventHandlerContext {
     pub(crate) migration_status: Arc<MigrationStatus>,
 
     pub(crate) event_receiver: VotorEventReceiver,
+    pub(crate) first_shred_receiver: FirstShredReceiver,
     pub(crate) timer_manager: Arc<RwLock<TimerManager>>,
 
     // Contexts
@@ -85,6 +86,15 @@ enum EventLoopError {
 
 pub(crate) struct EventHandler {
     t_event_handler: JoinHandle<()>,
+}
+
+/// Converts a first-shred notification from Blockstore into a Votor event.
+///
+/// Only the first slot of a leader window needs the event. Blockstore may report
+/// a slot more than once, which is fine because handling `FirstShred` is
+/// idempotent. Slots at or below root are dropped by `VotorEvent::should_ignore`.
+fn first_shred_event(slot: Slot) -> Option<VotorEvent> {
+    (first_of_consecutive_leader_slots(slot) == slot).then_some(VotorEvent::FirstShred(slot))
 }
 
 struct LocalContext {
@@ -121,6 +131,7 @@ impl EventHandler {
             validator_exit,
             migration_status,
             event_receiver,
+            first_shred_receiver,
             timer_manager,
             shared_context: ctx,
             voting_context: mut vctx,
@@ -167,7 +178,16 @@ impl EventHandler {
 
             while !exit.load(Ordering::Relaxed) {
                 let mut receive_event_time = Measure::start("receive_event");
-                let event = select! {
+                let event = select_biased! {
+                    recv(first_shred_receiver) -> msg => {
+                        let slot = msg.map_err(|_| {
+                            EventLoopError::ChannelDisconnected("first_shred_receiver")
+                        })?;
+                        match first_shred_event(slot) {
+                            Some(event) => Ok(event),
+                            None => continue,
+                        }
+                    },
                     recv(event_receiver) -> msg => {
                         msg
                     },
@@ -301,6 +321,7 @@ impl EventHandler {
                 )
                 .map_err(EventLoopError::ChannelDisconnected)?;
                 let (block, parent_block) = Self::get_block_parent_block(&bank);
+                let bank_id = bank.bank_id();
                 info!(
                     "{}: Block {block:?} parent {parent_block:?}",
                     local_context.my_pubkey
@@ -309,6 +330,7 @@ impl EventHandler {
                     &local_context.my_pubkey,
                     block,
                     parent_block,
+                    bank_id,
                     &mut local_context.pending_blocks,
                     vctx,
                     &mut votes,
@@ -320,11 +342,11 @@ impl EventHandler {
                         &mut votes,
                     )?;
                 } else if !vctx.vote_history.voted(slot) {
-                    local_context
-                        .pending_blocks
-                        .entry(slot)
-                        .or_default()
-                        .push((block, parent_block));
+                    local_context.pending_blocks.entry(slot).or_default().push((
+                        block,
+                        parent_block,
+                        bank_id,
+                    ));
                 }
                 Self::check_rootable_blocks_and_bank_hash_mismatches(
                     &local_context.my_pubkey,
@@ -390,7 +412,13 @@ impl EventHandler {
                 if vctx.vote_history.voted(slot) || local_context.received_shred.contains(&slot) {
                     return Ok(votes);
                 }
-                Self::try_skip_window(&local_context.my_pubkey, slot, vctx, &mut votes)?;
+                Self::try_skip_window(
+                    &local_context.my_pubkey,
+                    slot,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
             }
 
             // Skip timer for the slot has fired
@@ -399,13 +427,25 @@ impl EventHandler {
                 if vctx.vote_history.voted(slot) {
                     return Ok(votes);
                 }
-                Self::try_skip_window(&local_context.my_pubkey, slot, vctx, &mut votes)?;
+                Self::try_skip_window(
+                    &local_context.my_pubkey,
+                    slot,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
             }
 
             // We have observed the safe to notar condition, and can send a notar fallback vote
             VotorEvent::SafeToNotar(block) => {
                 info!("{}: SafeToNotar {block:?}", local_context.my_pubkey);
-                Self::try_skip_window(&local_context.my_pubkey, block.slot, vctx, &mut votes)?;
+                Self::try_skip_window(
+                    &local_context.my_pubkey,
+                    block.slot,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
                 if vctx.vote_history.its_over(block.slot)
                     || vctx
                         .vote_history
@@ -428,7 +468,13 @@ impl EventHandler {
             // We have observed the safe to skip condition, and can send a skip fallback vote
             VotorEvent::SafeToSkip(slot) => {
                 info!("{}: SafeToSkip {slot}", local_context.my_pubkey);
-                Self::try_skip_window(&local_context.my_pubkey, slot, vctx, &mut votes)?;
+                Self::try_skip_window(
+                    &local_context.my_pubkey,
+                    slot,
+                    &mut local_context.pending_blocks,
+                    vctx,
+                    &mut votes,
+                )?;
                 if vctx.vote_history.its_over(slot) || vctx.vote_history.voted_skip_fallback(slot) {
                     return Ok(votes);
                 }
@@ -456,9 +502,12 @@ impl EventHandler {
             }
 
             // We have finalized this block consider it for rooting
-            VotorEvent::Finalized(block, is_fast_finalization) => {
+            VotorEvent::Finalized {
+                block,
+                finalization_type,
+            } => {
                 info!(
-                    "{}: Finalized {block:?} fast: {is_fast_finalization}",
+                    "{}: Finalized {block:?} finalization_type: {finalization_type:?}",
                     local_context.my_pubkey
                 );
                 local_context.finalized_blocks.insert(block);
@@ -621,7 +670,7 @@ impl EventHandler {
             // We haven't finished replay for the block, so we can't trigger parent ready
             return None;
         }
-        if bank.block_id() != Some(block_id.to_hash()) {
+        if bank.block_id() != Some(block_id) {
             // We have a different block id for the slot, repair should kick in later
             return None;
         }
@@ -642,7 +691,7 @@ impl EventHandler {
         );
         Some(Block {
             slot: parent_slot,
-            block_id: BlockId::from(parent_block_id),
+            block_id: parent_block_id,
         })
     }
 
@@ -717,7 +766,7 @@ impl EventHandler {
         let slot = bank.slot();
         let block = Block {
             slot,
-            block_id: BlockId::from(bank.block_id().expect("Block id must be set upstream")),
+            block_id: bank.block_id().expect("Block id must be set upstream"),
         };
         let parent_slot = bank.parent_slot();
         let parent_block_id = bank.parent_block_id().unwrap_or_else(|| {
@@ -726,11 +775,11 @@ impl EventHandler {
             // id to snapshots, which can allow us to remove this and update
             // the default case in parent ready tracker.
             trace!("Using default block id for {slot} parent {parent_slot}");
-            Hash::default()
+            BlockId::default()
         });
         let parent_block = Block {
             slot: parent_slot,
-            block_id: BlockId::from(parent_block_id),
+            block_id: parent_block_id,
         };
         (block, parent_block)
     }
@@ -746,6 +795,7 @@ impl EventHandler {
         my_pubkey: &Pubkey,
         Block { slot, block_id }: Block,
         parent_block: Block,
+        bank_id: BankId,
         pending_blocks: &mut PendingBlocks,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
@@ -786,6 +836,7 @@ impl EventHandler {
             my_pubkey,
             CommitmentType::Notarize,
             slot,
+            bank_id,
             &voting_context.commitment_sender,
         );
         pending_blocks.remove(&slot);
@@ -803,17 +854,18 @@ impl EventHandler {
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
-        let blocks_to_check: Vec<(Block, Block)> = pending_blocks
+        let blocks_to_check: Vec<(Block, Block, BankId)> = pending_blocks
             .values()
             .flat_map(|blocks| blocks.iter())
             .copied()
             .collect();
 
-        for (block, parent_block) in blocks_to_check {
+        for (block, parent_block, bank_id) in blocks_to_check {
             Self::try_notar(
                 my_pubkey,
                 block,
                 parent_block,
+                bank_id,
                 pending_blocks,
                 voting_context,
                 votes,
@@ -864,6 +916,7 @@ impl EventHandler {
     fn try_skip_window(
         my_pubkey: &Pubkey,
         slot: Slot,
+        pending_blocks: &mut PendingBlocks,
         voting_context: &mut VotingContext,
         votes: &mut Vec<BLSOp>,
     ) -> Result<(), VoteError> {
@@ -885,6 +938,7 @@ impl EventHandler {
             {
                 votes.push(bls_op);
             }
+            pending_blocks.remove(&s);
         }
         Ok(())
     }
@@ -945,7 +999,7 @@ impl EventHandler {
 
                 // Check for bank hash mismatch
                 if bank.is_frozen()
-                    && bank.block_id() == Some(block.block_id.to_hash())
+                    && bank.block_id() == Some(block.block_id)
                     && let Some(expected_hash) = bank.expected_bank_hash()
                     && expected_hash != bank.hash()
                 {
@@ -968,9 +1022,7 @@ impl EventHandler {
                 (block.slot > old_root
                     && vctx.vote_history.voted(block.slot)
                     && bank.is_frozen()
-                    && bank
-                        .block_id()
-                        .is_some_and(|bid| bid == block.block_id.to_hash()))
+                    && bank.block_id().is_some_and(|bid| bid == block.block_id))
                 .then_some((block, bank.hash()))
             })
             .max_by_key(|(block, _)| block.slot)
@@ -1023,7 +1075,7 @@ mod tests {
         super::*,
         crate::{
             commitment::CommitmentAggregationData,
-            event::{LeaderWindowInfo, RepairEventReceiver},
+            event::{FinalizationType, LeaderWindowInfo, RepairEventReceiver},
             slot_clock::SharedAlpenglowSlotClock,
             vote_history_storage::{
                 FileVoteHistoryStorage, SavedVoteHistory, SavedVoteHistoryVersions,
@@ -1031,16 +1083,16 @@ mod tests {
             },
             voting_service::BLSOp,
         },
-        agave_bls_sigverify::rewards::RewardInput,
+        agave_bls_sigverify::{metric_types::ConsensusMetricsEventReceiver, rewards::RewardInput},
         agave_votor_messages::{
             consensus_message::{BLS_KEYPAIR_DERIVE_SEED, VoteMessage},
-            metric_types::ConsensusMetricsEventReceiver,
             wire::get_vote_payload_to_sign,
         },
         crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
         parking_lot::RwLock as PlRwLock,
         solana_bls_signatures::{keypair::Keypair as BLSKeypair, signature::SignatureAffine},
         solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
+        solana_hash::Hash,
         solana_keypair::Keypair,
         solana_ledger::{
             blockstore::Blockstore, blockstore_options::BlockstoreOptions, get_tmp_ledger_path,
@@ -1051,9 +1103,7 @@ mod tests {
             bank::{Bank, BankTestConfig, SlotLeader},
             bank_forks::BankForks,
             bank_forks_controller::{BankForksController, BankForksControllerError},
-            genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-            },
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
             installed_scheduler_pool::BankWithScheduler,
         },
         solana_streamer::evicting_sender::EvictingSender,
@@ -1114,6 +1164,7 @@ mod tests {
                 None,
                 Some(new_root),
                 &None,
+                None,
                 &self.drop_bank_sender,
                 &self.blockstore,
                 &self.leader_schedule_cache,
@@ -1156,11 +1207,8 @@ mod tests {
             .rev()
             .map(|i| 100_u64.saturating_add(i as u64))
             .collect::<Vec<_>>();
-        let genesis = create_genesis_config_with_alpenglow_vote_accounts(
-            1_000_000_000,
-            &validator_keypairs,
-            stakes,
-        );
+        let genesis =
+            create_genesis_config_with_vote_accounts(1_000_000_000, &validator_keypairs, stakes);
         let my_index = 0;
         let my_node_keypair = validator_keypairs[my_index].node_keypair.insecure_clone();
         let my_vote_keypair = validator_keypairs[my_index].vote_keypair.insecure_clone();
@@ -1410,9 +1458,12 @@ mod tests {
             self.bls_ops.append(&mut new_ops);
         }
 
-        fn send_finalized_event(&mut self, block: Block, is_fast_finalization: bool) {
+        fn send_finalized_event(&mut self, block: Block, finalization_type: FinalizationType) {
             let mut new_ops = EventHandler::handle_event(
-                VotorEvent::Finalized(block, is_fast_finalization),
+                VotorEvent::Finalized {
+                    block,
+                    finalization_type,
+                },
                 &self.timer_manager,
                 &self.shared_context,
                 &mut self.voting_context,
@@ -1451,7 +1502,7 @@ mod tests {
 
         fn create_block_only(&mut self, slot: Slot, parent_bank: Arc<Bank>) -> Arc<Bank> {
             let bank = Bank::new_from_parent(parent_bank, SlotLeader::new_unique(), slot);
-            bank.set_block_id(Some(Hash::new_unique()));
+            bank.set_block_id(Some(BlockId::new_unique()));
             bank.freeze();
             let mut bank_forks_w = self.bank_forks.write().unwrap();
             bank_forks_w.insert(bank);
@@ -1563,6 +1614,15 @@ mod tests {
             let commitment = self.commitment_receiver.try_recv().unwrap();
             assert_eq!(commitment.commitment_type, expected_type);
             assert_eq!(commitment.slot, expected_slot);
+            assert_eq!(
+                commitment.bank_id,
+                self.bank_forks
+                    .read()
+                    .unwrap()
+                    .get(expected_slot)
+                    .unwrap()
+                    .bank_id()
+            );
         }
 
         fn check_no_vote_or_commitment(&mut self) {
@@ -1651,7 +1711,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(slot, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
 
         test_context.check_for_metrics_event(ConsensusMetricsEvent::ParentReadySeen { slot });
 
@@ -1668,7 +1728,7 @@ mod tests {
         let slot = 2;
         let bank2 = test_context.create_block_and_send_block_event(slot, bank1.clone());
         test_context.check_alpenglow_slot(1);
-        let block_id_2 = BlockId::from(bank2.block_id().unwrap());
+        let block_id_2 = bank2.block_id().unwrap();
 
         // Because 2 is middle of window, we should see Notarize vote for block 2 even without parentready
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {
@@ -1683,7 +1743,7 @@ mod tests {
         // Slot 4 completed replay without parent ready or parent notarized should not trigger Notarize vote
         let slot = 4;
         let bank4 = test_context.create_block_and_send_block_event(slot, bank2);
-        let block_id_4 = BlockId::from(bank4.block_id().unwrap());
+        let block_id_4 = bank4.block_id().unwrap();
 
         // Send parent ready for slot 4 should trigger Notarize vote for slot 4
         test_context.send_parent_ready_event(
@@ -1739,7 +1799,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
 
         // Add parent ready for 0 to trigger notar vote for 1
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
@@ -1757,7 +1817,7 @@ mod tests {
         test_context.check_for_vote(&Vote::new_finalization_vote(1));
 
         let bank2 = test_context.create_block_and_send_block_event(2, bank1);
-        let block_id_2 = BlockId::from(bank2.block_id().unwrap());
+        let block_id_2 = bank2.block_id().unwrap();
         // Both Notarize and Finalize votes should trigger for 2
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {
             slot: 2,
@@ -1773,7 +1833,7 @@ mod tests {
         // Create bank3 but do not Notarize, so Finalize vote should not trigger
         let slot = 3;
         let bank3 = test_context.create_block_only(slot, bank2);
-        let block_id_3 = BlockId::from(bank3.block_id().unwrap());
+        let block_id_3 = bank3.block_id().unwrap();
         // Check no notarization vote for 3
         test_context.check_no_vote_or_commitment();
 
@@ -1870,6 +1930,29 @@ mod tests {
     }
 
     #[test]
+    fn test_try_skip_window_clears_pending_blocks() {
+        let mut test_context = setup();
+
+        // Without a parent ready, the replayed block for slot 1 can't be voted on yet
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        test_context.create_block_and_send_block_event(1, root_bank);
+        test_context.check_no_vote_or_commitment();
+        assert!(test_context.local_context.pending_blocks.contains_key(&1));
+
+        // Skipping the window means we will never vote notarize on the pending block
+        test_context.send_timeout_event(1);
+        test_context.check_for_vote(&Vote::new_skip_vote(1));
+        test_context.check_for_vote(&Vote::new_skip_vote(2));
+        test_context.check_for_vote(&Vote::new_skip_vote(3));
+        assert!(test_context.local_context.pending_blocks.is_empty());
+    }
+
+    #[test]
     fn test_received_safe_to_notar() {
         let mut test_context = setup();
 
@@ -1882,7 +1965,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank_1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1_old = BlockId::from(bank_1.block_id().unwrap());
+        let block_id_1_old = bank_1.block_id().unwrap();
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
 
         test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
@@ -1943,7 +2026,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank_1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank_1.block_id().unwrap());
+        let block_id_1 = bank_1.block_id().unwrap();
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
 
         test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
@@ -2017,7 +2100,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
 
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
 
@@ -2033,7 +2116,7 @@ mod tests {
                 slot: 1,
                 block_id: block_id_1,
             },
-            true,
+            FinalizationType::Fast,
         );
         // Listen on drop bank receiver, it should get bank 0
         let dropped_banks = test_context.drop_bank_receiver.try_recv().unwrap();
@@ -2041,6 +2124,62 @@ mod tests {
         assert_eq!(dropped_banks[0].slot(), 0);
         // The bank forks root should be updated to 1
         assert_eq!(test_context.bank_forks.read().unwrap().root(), 1);
+    }
+
+    #[test]
+    fn test_finalized_leaves_rooted_commitment_to_replay() {
+        // Ignores set-root commands, like replay before it gets to one.
+        struct NoopSetRootBankForksController {
+            inner: Arc<dyn BankForksController>,
+        }
+
+        impl BankForksController for NoopSetRootBankForksController {
+            fn insert_bank(
+                &self,
+                bank: Bank,
+            ) -> Result<BankWithScheduler, BankForksControllerError> {
+                self.inner.insert_bank(bank)
+            }
+
+            fn enqueue_set_root(&self, _new_root: Block) {}
+
+            fn clear_bank(&self, slot: Slot) -> Result<(), BankForksControllerError> {
+                self.inner.clear_bank(slot)
+            }
+        }
+
+        let mut test_context = setup();
+        test_context.root_context.bank_forks_controller =
+            Arc::new(NoopSetRootBankForksController {
+                inner: test_context.root_context.bank_forks_controller.clone(),
+            });
+
+        let root_bank = test_context
+            .bank_forks
+            .read()
+            .unwrap()
+            .sharable_banks()
+            .root();
+        let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
+        let block_1 = Block {
+            slot: 1,
+            block_id: bank1.block_id().unwrap(),
+        };
+        test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
+        test_context.check_parent_ready_slot((1, test_context.local_context.genesis_block));
+        test_context.check_for_vote(&Vote::new_notarization_vote(block_1));
+        test_context.check_for_commitment(CommitmentType::Notarize, 1);
+
+        // Votor picks slot 1 as root, but replay hasn't written the root marker
+        // yet, so the commitment cache must not hear about the root.
+        test_context.send_finalized_event(block_1, FinalizationType::Fast);
+        assert!(
+            !test_context
+                .commitment_receiver
+                .try_iter()
+                .any(|commitment| commitment.commitment_type == CommitmentType::Rooted),
+            "votor published a root before replay applied it",
+        );
     }
 
     #[test]
@@ -2054,11 +2193,11 @@ mod tests {
             .sharable_banks()
             .root();
         let bank = test_context.create_block_only(1, root_bank);
-        let block_id = BlockId::from(bank.block_id().unwrap());
+        let block_id = bank.block_id().unwrap();
         let expected_hash = Hash::new_unique();
         bank.set_expected_bank_hash(expected_hash);
 
-        test_context.send_finalized_event(Block { slot: 1, block_id }, true);
+        test_context.send_finalized_event(Block { slot: 1, block_id }, FinalizationType::Fast);
     }
 
     #[test]
@@ -2080,8 +2219,48 @@ mod tests {
                 slot: 1,
                 block_id: finalized_block_id,
             },
-            true,
+            FinalizationType::Fast,
         );
+    }
+
+    #[test]
+    fn test_recovery_parent_ready_keeps_anchored_window_time() {
+        let mut test_context = setup();
+        let root_bank = test_context.voting_context.sharable_banks.root();
+        let bank4 = test_context.create_block_and_send_block_event(4, root_bank);
+        test_context.send_parent_ready_event(4, test_context.local_context.genesis_block);
+        test_context.check_alpenglow_slot(4);
+        let anchor = test_context.shared_context.alpenglow_slot_clock.load();
+        let block4 = Block {
+            slot: 4,
+            block_id: bank4.block_id().unwrap(),
+        };
+        let bank5 = test_context.create_block_and_send_block_event(5, bank4);
+        let block5 = Block {
+            slot: 5,
+            block_id: bank5.block_id().unwrap(),
+        };
+
+        // Root advancement prunes readiness for slot 4 before asynchronous bank
+        // cleanup. Recovery can establish readiness for 5 while its parent is
+        // still available, but this must not restart the window's clock.
+        test_context.voting_context.vote_history.set_root(5);
+        assert_eq!(
+            test_context
+                .voting_context
+                .vote_history
+                .highest_parent_ready_slot(),
+            None
+        );
+        test_context.send_finalized_event(block5, FinalizationType::Fast);
+        test_context.check_parent_ready_slot((5, block4));
+        assert_eq!(
+            test_context.shared_context.alpenglow_slot_clock.load(),
+            anchor
+        );
+
+        test_context.send_parent_ready_event(8, block5);
+        test_context.check_alpenglow_slot(8);
     }
 
     #[test]
@@ -2096,17 +2275,17 @@ mod tests {
             .sharable_banks()
             .root();
         let bank4 = test_context.create_block_and_send_block_event(4, root_bank);
-        let block_id_4 = BlockId::from(bank4.block_id().unwrap());
+        let block_id_4 = bank4.block_id().unwrap();
 
         let bank5 = test_context.create_block_and_send_block_event(5, bank4);
-        let block_id_5 = BlockId::from(bank5.block_id().unwrap());
+        let block_id_5 = bank5.block_id().unwrap();
 
         test_context.send_finalized_event(
             Block {
                 slot: 5,
                 block_id: block_id_5,
             },
-            true,
+            FinalizationType::Fast,
         );
 
         // We should now have parent ready for slot 5
@@ -2121,13 +2300,13 @@ mod tests {
         // We are partitioned off from rest of the network, and suddenly received finalize for
         // slot 9 a little before we finished replay slot 9
         let bank9 = test_context.create_block_only(9, bank5);
-        let block_id_9 = BlockId::from(bank9.block_id().unwrap());
+        let block_id_9 = bank9.block_id().unwrap();
         test_context.send_finalized_event(
             Block {
                 slot: 9,
                 block_id: block_id_9,
             },
-            true,
+            FinalizationType::Fast,
         );
 
         test_context.send_block_event(9, bank9);
@@ -2153,17 +2332,17 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
 
         let bank4 = test_context.create_block_and_send_block_event(4, bank1);
-        let block_id_4 = BlockId::from(bank4.block_id().unwrap());
+        let block_id_4 = bank4.block_id().unwrap();
 
         test_context.send_finalized_event(
             Block {
                 slot: 4,
                 block_id: block_id_4,
             },
-            true,
+            FinalizationType::Fast,
         );
 
         test_context.check_parent_ready_slot((
@@ -2187,7 +2366,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
 
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {
@@ -2217,7 +2396,7 @@ mod tests {
                 slot: 1,
                 block_id: block_id_1,
             },
-            true,
+            FinalizationType::Fast,
         );
         assert!(test_context.local_context.standstill_slot.is_none());
 
@@ -2293,7 +2472,7 @@ mod tests {
         // We should now be able to vote again
         let slot = 4;
         let bank4 = test_context.create_block_and_send_block_event(slot, root_bank);
-        let block_id_4 = BlockId::from(bank4.block_id().unwrap());
+        let block_id_4 = bank4.block_id().unwrap();
         test_context.send_parent_ready_event(slot, test_context.local_context.genesis_block);
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {
             slot,
@@ -2330,10 +2509,10 @@ mod tests {
             restored_root + 1,
             voted_slot,
         ] {
-            test_context
-                .local_context
-                .pending_blocks
-                .insert(slot, vec![(Block::new_unique(slot), parent_block)]);
+            test_context.local_context.pending_blocks.insert(
+                slot,
+                vec![(Block::new_unique(slot), parent_block, BankId::default())],
+            );
         }
         test_context.local_context.standstill_slot = Some(restored_root - 1);
 
@@ -2390,10 +2569,10 @@ mod tests {
         let rooted_bank = test_context.create_block_and_send_block_event(effective_root, root_bank);
         let rooted_block = Block {
             slot: effective_root,
-            block_id: BlockId::from(rooted_bank.block_id().unwrap()),
+            block_id: rooted_bank.block_id().unwrap(),
         };
         test_context.send_parent_ready_event(effective_root, Block::default());
-        test_context.send_finalized_event(rooted_block, true);
+        test_context.send_finalized_event(rooted_block, FinalizationType::Fast);
         assert_eq!(
             test_context.bank_forks.read().unwrap().root(),
             effective_root
@@ -2420,10 +2599,10 @@ mod tests {
             effective_root + 1,
             voted_slot,
         ] {
-            test_context
-                .local_context
-                .pending_blocks
-                .insert(slot, vec![(Block::new_unique(slot), parent_block)]);
+            test_context.local_context.pending_blocks.insert(
+                slot,
+                vec![(Block::new_unique(slot), parent_block, BankId::default())],
+            );
         }
 
         test_context
@@ -2500,7 +2679,7 @@ mod tests {
             .sharable_banks()
             .root();
         let bank1 = test_context.create_block_and_send_block_event(1, root_bank);
-        let block_id_1 = BlockId::from(bank1.block_id().unwrap());
+        let block_id_1 = bank1.block_id().unwrap();
         test_context.send_parent_ready_event(1, test_context.local_context.genesis_block);
         let block = Block {
             slot: 1,
@@ -2527,7 +2706,7 @@ mod tests {
                 slot: 1,
                 block_id: block_id_1,
             },
-            false,
+            FinalizationType::Slow,
         );
         assert!(test_context.local_context.standstill_slot.is_none());
     }

@@ -8,7 +8,7 @@ use {
             vote_pool::{VotePoolError, VotePools},
         },
         consensus_pool_service::{PoolMessage, PoolVote},
-        event::VotorEvent,
+        event::{FinalizationType, VotorEvent},
     },
     agave_bls_sigverify::generated_cert_types::GeneratedCertTypes,
     agave_votor_messages::{
@@ -19,6 +19,7 @@ use {
         consensus_message::Block,
         finalized_slot::FinalizedSlot,
         migration::MigrationStatus,
+        stake::Stake,
     },
     log::trace,
     solana_clock::Slot,
@@ -121,7 +122,7 @@ impl ConsensusPool {
         &mut self,
         rank_map: &BLSPubkeyToRankMap,
         msg: &PoolVote,
-    ) -> Result<(u64, Option<Certificate>), AddVoteError> {
+    ) -> Result<(Stake, Option<Certificate>), AddVoteError> {
         self.vote_pools
             .add_pool_vote(
                 rank_map.len(),
@@ -158,9 +159,12 @@ impl ConsensusPool {
                     .add_new_notar_fallback_or_stronger(block, events);
 
                 if let Some(finalize_cert) = self.get_finalize_cert(block.slot) {
-                    // It's fine to set FastFinalization to false here, because
+                    // It's fine to set FastFinalization to Slow here, because
                     // we will report correctly as long as we have FastFinalization cert.
-                    events.push(VotorEvent::Finalized(block, false));
+                    events.push(VotorEvent::Finalized {
+                        block,
+                        finalization_type: FinalizationType::Slow,
+                    });
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(block.slot))
@@ -184,7 +188,10 @@ impl ConsensusPool {
             CertificateType::Finalize(slot) => {
                 if let Some(notarize_cert) = self.get_notarize_cert(slot) {
                     let block = notarize_cert.block;
-                    events.push(VotorEvent::Finalized(block, false));
+                    events.push(VotorEvent::Finalized {
+                        block,
+                        finalization_type: FinalizationType::Slow,
+                    });
                     if self
                         .highest_finalized_slot()
                         .is_none_or(|s| s < FinalizedSlot::Slow(slot))
@@ -206,7 +213,10 @@ impl ConsensusPool {
                 }
             }
             CertificateType::FinalizeFast(block) => {
-                events.push(VotorEvent::Finalized(block, true));
+                events.push(VotorEvent::Finalized {
+                    block,
+                    finalization_type: FinalizationType::Fast,
+                });
                 self.parent_ready_tracker
                     .add_new_notar_fallback_or_stronger(block, events);
                 if self
@@ -592,11 +602,9 @@ mod tests {
         },
         solana_clock::Slot,
         solana_runtime::{
-            bank::{Bank, NewBankOptions, SlotLeader},
+            bank::{Bank, SlotLeader},
             bank_forks::BankForks,
-            genesis_utils::{
-                ValidatorVoteKeypairs, create_genesis_config_with_alpenglow_vote_accounts,
-            },
+            genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
         solana_signer::Signer,
         solana_signer_store::encode_base2,
@@ -639,7 +647,7 @@ mod tests {
                 get_cluster_info(validator_keypairs[0].vote_keypair.insecure_clone());
             let root_block = Block {
                 slot: root_bank.slot(),
-                block_id: BlockId::from(root_bank.block_id().unwrap_or_default()),
+                block_id: root_bank.block_id().unwrap_or_default(),
             };
             let initial_parent_ready = (root_bank.slot().checked_add(1).unwrap(), root_block);
             Self {
@@ -818,13 +826,13 @@ mod tests {
     }
 
     fn create_bank(slot: Slot, parent: Arc<Bank>, leader: SlotLeader) -> Bank {
-        Bank::new_from_parent_with_options(parent, leader, slot, NewBankOptions::default())
+        Bank::new_from_parent(parent, leader, slot)
     }
 
     pub(crate) fn create_bank_forks(
         validator_keypairs: &[ValidatorVoteKeypairs],
     ) -> Arc<RwLock<BankForks>> {
-        let genesis = create_genesis_config_with_alpenglow_vote_accounts(
+        let genesis = create_genesis_config_with_vote_accounts(
             1_000_000_000,
             validator_keypairs,
             vec![100; validator_keypairs.len()],
@@ -2002,7 +2010,7 @@ mod tests {
         let parent_bank = ctx.bank_forks.read().unwrap().root_bank();
         let root_bank = create_bank(63, parent_bank, SlotLeader::new_unique());
         let root_block_id = BlockId::new_unique();
-        root_bank.set_block_id(Some(root_block_id.to_hash()));
+        root_bank.set_block_id(Some(root_block_id));
         root_bank.freeze();
         let root_block = Block {
             slot: root_bank.slot(),

@@ -1,6 +1,13 @@
-This is the runtime prototype for SIMD-0676. The account layout follows the
-264-byte entry format in the November 19 draft, with eight retained epochs.
+This is the Agave v5.0 runtime prototype for [SIMD-0676]. It also uses the
+[BLS signer-index amendment] to SIMD-0326. The account layout has 264-byte
+entries and retains the current snapshot epoch and seven previous epochs.
 Version 1 has not been released or activated.
+
+The snapshot taken at the start of epoch E supplies consensus in E + 1.
+The leader-schedule offset must equal the normal epoch length. Genesis,
+activation, publication, and snapshot restoration reject incompatible offsets
+while this feature is active. Custom schedules keep their existing behavior
+when the feature is inactive. Activation does not backfill earlier epochs.
 
 Publication copies the admitted boundary vote states before reward distribution.
 Snapshot loading validates the restored epoch accounts against the historical
@@ -18,5 +25,17 @@ corresponding vote-state APIs to land first.
 
 Tests cover the wire offsets and absent values, invalid accounts, publication
 and closure, funding, raw commissions, old reward tuples, excluded BLS entries,
-and full and incremental snapshot archive restoration. The feature remains
-unactivated and this branch is a prototype, not a release candidate.
+full and incremental snapshot archive restoration, and schedule-offset checks.
+Run the runtime and account-format tests from the workspace root with:
+
+```sh
+cargo test --locked -p solana-runtime -p solana-epoch-stakes-program --features agave-unstable-api --lib
+cargo test --locked -p solana-cli --features agave-unstable-api --lib feature::tests
+```
+
+The feature remains unactivated. Future vote-state adapters and removal of
+redundant snapshot wire fields are still required before this prototype can
+replace the complete historical manifest data.
+
+[SIMD-0676]: https://github.com/solana-foundation/solana-improvement-documents/pull/676
+[BLS signer-index amendment]: https://github.com/solana-foundation/solana-improvement-documents/pull/727

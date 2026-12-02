@@ -7,10 +7,7 @@ use {
     },
     crate::cluster_nodes::ClusterNodesCache,
     agave_votor::event::VotorEventSender,
-    agave_votor_messages::{
-        consensus_message::{Block, BlockId},
-        migration::MigrationStatus,
-    },
+    agave_votor_messages::consensus_message::{Block, BlockId},
     solana_cost_model::shred_limit::{
         DEFAULT_MAX_CODE_SHREDS_PER_SLOT, DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
     },
@@ -19,15 +16,12 @@ use {
     solana_keypair::Keypair,
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
-        shred::{
-            ProcessShredsStats, ReedSolomonCache, Shred, ShredType, Shredder,
-            merkle_tree::MerkleTree,
-        },
+        shred::{ProcessShredsStats, Shred, ShredType, Shredder, merkle_tree::MerkleTree},
     },
     solana_runtime::bank::Bank,
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
-    std::{borrow::Cow, collections::VecDeque, sync::RwLock},
+    std::{collections::VecDeque, sync::RwLock},
 };
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
@@ -41,7 +35,7 @@ pub struct StandardBroadcastRun {
     // Parent encoded in shred headers. This must remain stable for the slot
     // because it is used to derive PARENT_OFFSET.
     parent: Slot,
-    parent_block_id: Hash,
+    parent_block_id: BlockId,
     // Parent slot and block id committed into the double-merkle block id. This
     // can change after an UpdateParent marker.
     parent_for_double_merkle: Block,
@@ -62,8 +56,6 @@ pub struct StandardBroadcastRun {
     num_batches: usize,
     cluster_nodes_cache: Arc<ClusterNodesCache<BroadcastStage>>,
     leader_schedule_cache: Arc<LeaderScheduleCache>,
-    reed_solomon_cache: Arc<ReedSolomonCache>,
-    migration_status: Arc<MigrationStatus>,
     votor_event_sender: VotorEventSender,
     max_data_shreds_per_slot: u32,
     max_code_shreds_per_slot: u32,
@@ -78,7 +70,6 @@ enum BroadcastError {
 impl StandardBroadcastRun {
     pub(super) fn new(
         shred_version: u16,
-        migration_status: Arc<MigrationStatus>,
         votor_event_sender: VotorEventSender,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
     ) -> Self {
@@ -89,7 +80,7 @@ impl StandardBroadcastRun {
         Self {
             slot: Slot::MAX,
             parent: Slot::MAX,
-            parent_block_id: Hash::default(),
+            parent_block_id: BlockId::default(),
             parent_for_double_merkle: Block {
                 slot: Slot::MAX,
                 block_id: BlockId::default(),
@@ -109,8 +100,6 @@ impl StandardBroadcastRun {
             num_batches: 0,
             cluster_nodes_cache,
             leader_schedule_cache,
-            reed_solomon_cache: Arc::<ReedSolomonCache>::default(),
-            migration_status,
             votor_event_sender,
             max_data_shreds_per_slot: DEFAULT_MAX_DATA_SHREDS_PER_SLOT,
             max_code_shreds_per_slot: DEFAULT_MAX_CODE_SHREDS_PER_SLOT,
@@ -163,7 +152,9 @@ impl StandardBroadcastRun {
             ) {
                 Ok(chained_merkle_root) => chained_merkle_root,
                 // This is a snapshot slot that we don't have the shreds for. Use the block id from the snapshot
-                Err(Error::UnknownLastIndex(_)) | Err(Error::UnknownSlotMeta(_)) => parent_block_id,
+                Err(Error::UnknownLastIndex(_)) | Err(Error::UnknownSlotMeta(_)) => {
+                    parent_block_id.to_hash()
+                }
                 Err(e) => panic!(
                     "Unexpected error while producing leader block for {}: {e:?}",
                     bank.slot()
@@ -176,7 +167,7 @@ impl StandardBroadcastRun {
         self.parent_block_id = parent_block_id;
         self.parent_for_double_merkle = Block {
             slot: bank.parent_slot(),
-            block_id: BlockId::from(parent_block_id),
+            block_id: parent_block_id,
         };
         self.chained_merkle_root = chained_merkle_root;
         self.double_merkle_leaves.clear();
@@ -210,7 +201,6 @@ impl StandardBroadcastRun {
                 self.chained_merkle_root,
                 self.next_shred_index,
                 self.next_code_index,
-                &self.reed_solomon_cache,
                 &mut self.process_shreds_stats,
             );
         // These shreds will finish the slot so no need to update
@@ -244,7 +234,6 @@ impl StandardBroadcastRun {
                     self.chained_merkle_root,
                     self.next_shred_index,
                     self.next_code_index,
-                    &self.reed_solomon_cache,
                     process_stats,
                 );
         shreds.iter().for_each(|shred| {
@@ -256,9 +245,6 @@ impl StandardBroadcastRun {
             *next_index = (*next_index).max(shred.index() + 1);
         });
 
-        if self
-            .migration_status
-            .should_use_double_merkle_block_id(self.slot)
         {
             let fec_set_roots = shreds
                 .iter()
@@ -271,8 +257,6 @@ impl StandardBroadcastRun {
             if let Some(fec_set_root) = self.double_merkle_leaves.last() {
                 self.chained_merkle_root = *fec_set_root;
             }
-        } else if let Some(shred) = shreds.last() {
-            self.chained_merkle_root = shred.merkle_root().expect("no more legacy shreds");
         }
         if self.next_shred_index > self.max_data_shreds_per_slot {
             return Err(BroadcastError::TooManyShreds);
@@ -297,7 +281,7 @@ impl StandardBroadcastRun {
         let parent_for_double_merkle = match update_parent {
             VersionedUpdateParent::V1(update_parent) => Block {
                 slot: update_parent.new_parent_slot,
-                block_id: BlockId::from(update_parent.new_parent_block_id),
+                block_id: update_parent.new_parent_block_id,
             },
         };
         self.parent_for_double_merkle = parent_for_double_merkle;
@@ -430,11 +414,7 @@ impl StandardBroadcastRun {
             .saturating_add(bank.ticks_per_slot())
             .saturating_sub(bank.max_tick_height());
 
-        let mut shreds = if maybe_send_header
-            && self
-                .migration_status
-                .should_allow_block_markers(bank.slot())
-        {
+        let mut shreds = if maybe_send_header {
             let header = BlockComponent::new_block_header(self.parent, self.parent_block_id);
             self.component_to_shreds(keypair, &header, reference_tick as u8, false, process_stats)
                 .unwrap()
@@ -469,12 +449,7 @@ impl StandardBroadcastRun {
             && shred.index() == 0
         {
             blockstore
-                .insert_cow_shreds(
-                    [Cow::Borrowed(shred)],
-                    true, // is_trusted
-                    pinnable_slice,
-                    write_batch,
-                )
+                .insert_trusted_shreds([shred.clone()], pinnable_slice, write_batch)
                 .expect("Failed to insert shreds in blockstore");
         }
         to_shreds_time.stop();
@@ -510,10 +485,7 @@ impl StandardBroadcastRun {
             self.completed = true;
 
             // Populate the block id and send for voting
-            let block_id = if self
-                .migration_status
-                .should_use_double_merkle_block_id(bank.slot())
-            {
+            let block_id = {
                 // Block id is the double merkle root
                 let fec_set_count = u32::try_from(self.double_merkle_leaves.len()).unwrap();
                 // Add the final leaf (parent info)
@@ -528,17 +500,9 @@ impl StandardBroadcastRun {
                 )
                 .expect("Double merkle tree construction cannot fail");
                 *merkle_tree.root()
-            } else {
-                // The block id is the merkle root of the last FEC set which is now the chained merkle root
-                self.chained_merkle_root
             };
 
-            broadcast_utils::set_block_id_and_send(
-                &self.migration_status,
-                &self.votor_event_sender,
-                bank,
-                block_id,
-            )?;
+            broadcast_utils::set_block_id_and_send(&self.votor_event_sender, bank, block_id)?;
         }
 
         Ok(())
@@ -562,14 +526,9 @@ impl StandardBroadcastRun {
             .map(usize::from)
             .unwrap_or_default();
         let num_shreds = shreds.len();
-        let shreds = shreds.iter().skip(offset).map(Cow::Borrowed);
+        let shreds = shreds.iter().skip(offset).cloned();
         blockstore
-            .insert_cow_shreds(
-                shreds,
-                /*is_trusted:*/ true,
-                pinnable_slice,
-                write_batch,
-            )
+            .insert_trusted_shreds(shreds, pinnable_slice, write_batch)
             .expect("Failed to insert shreds in blockstore");
         let insert_shreds_elapsed = insert_shreds_start.elapsed();
         let new_insert_shreds_stats = InsertShredsStats {
@@ -648,10 +607,8 @@ impl StandardBroadcastRun {
         self.process_shreds_stats
             .submit(name, self.slot, slot_broadcast_time);
     }
-}
 
-impl BroadcastRun for StandardBroadcastRun {
-    fn run<'db>(
+    pub(super) fn run<'db>(
         &mut self,
         keypair: &Keypair,
         blockstore: &'db Blockstore,
@@ -680,7 +637,8 @@ impl BroadcastRun for StandardBroadcastRun {
             &mut process_stats,
         )
     }
-    fn transmit(
+
+    pub(super) fn transmit(
         &mut self,
         receiver: &TransmitReceiver,
         cluster_info: &ClusterInfo,
@@ -690,7 +648,8 @@ impl BroadcastRun for StandardBroadcastRun {
         let (shreds, batch_info) = receiver.recv()?;
         self.broadcast(sock, cluster_info, shreds, batch_info, bank_forks)
     }
-    fn record<'db>(
+
+    pub(super) fn record<'db>(
         &mut self,
         receiver: &RecordReceiver,
         blockstore: &'db Blockstore,
@@ -713,8 +672,9 @@ impl BroadcastRun for StandardBroadcastRun {
 mod test {
     use {
         super::*,
-        assert_matches::assert_matches,
+        agave_shred_wire_format::constants::DATA_SHREDS_PER_FEC_BLOCK,
         rand::Rng,
+        solana_clock::DEFAULT_NS_PER_TICK_400_MS,
         solana_entry::entry::create_ticks,
         solana_genesis_config::GenesisConfig,
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
@@ -725,7 +685,7 @@ mod test {
             blockstore_meta::SlotMeta,
             genesis_utils::create_genesis_config,
             get_tmp_ledger_path,
-            shred::{DATA_SHREDS_PER_FEC_BLOCK, ShredFlags, layout, max_ticks_per_n_shreds},
+            shred::{ShredFlags, layout, max_ticks_per_n_shreds},
         },
         solana_net_utils::{SocketAddrSpace, sockets::bind_to_localhost_unique},
         solana_pubkey::Pubkey,
@@ -735,8 +695,7 @@ mod test {
             slot_params::{slot_time_feature_gates, slot_time_feature_ids},
         },
         solana_signer::Signer,
-        std::{ops::Deref, sync::Arc, time::Duration},
-        test_case::test_case,
+        std::{assert_matches, ops::Deref, sync::Arc, time::Duration},
     };
 
     #[allow(clippy::type_complexity)]
@@ -823,7 +782,6 @@ mod test {
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let mut run = StandardBroadcastRun::new(
             0,
-            Arc::new(MigrationStatus::post_migration_status()),
             votor_event_sender,
             test_leader_schedule_cache(&parent_bank),
         );
@@ -928,6 +886,8 @@ mod test {
             Blockstore::open(&ledger_path).expect("Expected to be able to open database ledger"),
         );
         let mut genesis_config = create_genesis_config(10_000).genesis_config;
+        genesis_config.poh_config.target_tick_duration =
+            Duration::from_nanos(DEFAULT_NS_PER_TICK_400_MS);
         let slot_time_features = slot_time_feature_ids().to_vec();
         deactivate_features(&mut genesis_config, &slot_time_features);
         for feature_id in feature_ids {
@@ -957,12 +917,8 @@ mod test {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut standard_broadcast_run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
 
         standard_broadcast_run
             .process_receive_results(
@@ -988,21 +944,17 @@ mod test {
         let keypair = Arc::new(Keypair::new());
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut run = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         assert!(run.completed);
 
         // Set up the slot to be interrupted
-        let next_shred_index = 10;
+        let next_shred_index = 32;
         let slot = 1;
         let parent = 0;
         run.chained_merkle_root = Hash::new_from_array(rand::rng().random());
         run.next_shred_index = next_shred_index;
-        run.next_code_index = 17;
+        run.next_code_index = next_shred_index;
         run.slot = slot;
         run.parent = parent;
         run.completed = false;
@@ -1024,9 +976,9 @@ mod test {
         assert!(shred.verify(&keypair.pubkey()));
     }
 
-    #[test_case(MigrationStatus::default(), 1 ; "pre_migration")]
-    #[test_case(MigrationStatus::post_migration_status(), 2 ; "alpenglow_enabled")]
-    fn test_slot_interrupt(migration_status: MigrationStatus, shred_multiplier: u64) {
+    #[test]
+    fn test_slot_interrupt() {
+        let shred_multiplier = 2;
         // Setup
         let num_shreds_per_slot = DATA_SHREDS_PER_FEC_BLOCK as u64;
         let (blockstore, genesis_config, cluster_info, bank0, leader_keypair, socket, bank_forks) =
@@ -1044,12 +996,8 @@ mod test {
 
         // Step 1: Make an incomplete transmission for slot 1
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run = StandardBroadcastRun::new(
-            0,
-            Arc::new(migration_status),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank0),
-        );
+        let mut standard_broadcast_run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank0));
         standard_broadcast_run
             .test_process_receive_results(
                 &leader_keypair,
@@ -1110,7 +1058,7 @@ mod test {
 
         // Step 2: Make a transmission for another bank that interrupts the transmission for
         // slot 1
-        bank1.set_block_id(Some(Hash::new_unique()));
+        bank1.set_block_id(Some(BlockId::new_unique()));
         let bank2 = new_child_bank(&bank1, 2);
         let interrupted_slot = standard_broadcast_run.slot;
         // Interrupting the slot should cause the unfinished_slot and stats to reset
@@ -1197,12 +1145,8 @@ mod test {
         let mut write_batch = blockstore.get_write_batch();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let mut last_tick_height = bank.tick_height();
-        let mut standard_broadcast_run = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut standard_broadcast_run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         let mut process_ticks = |num_ticks| {
             let ticks = create_ticks(num_ticks, 0, genesis_config.hash());
             last_tick_height += ticks.len() as u64;
@@ -1272,12 +1216,8 @@ mod test {
         };
 
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut standard_broadcast_run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         standard_broadcast_run
             .test_process_receive_results(
                 &leader_keypair,
@@ -1318,12 +1258,8 @@ mod test {
             .unwrap();
 
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank1),
-        );
+        let mut standard_broadcast_run =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank1));
         let (bsend, brecv) = bounded(1024);
         let (ssend, srecv) = bounded(1024);
         let mut pinnable_slice = blockstore.new_pinnable_slice();
@@ -1438,12 +1374,8 @@ mod test {
         let keypair = Keypair::new();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut bs = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::default()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut bs =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         bs.slot = 1;
         bs.parent = 0;
         bs.max_data_shreds_per_slot = 1000;
@@ -1475,19 +1407,15 @@ mod test {
         let keypair = Keypair::new();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut bs = StandardBroadcastRun::new(
-            0,
-            Arc::new(MigrationStatus::post_migration_status()),
-            votor_event_sender,
-            test_leader_schedule_cache(&bank),
-        );
+        let mut bs =
+            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
         bs.slot = 12;
         bs.parent = 10;
-        let original_parent_block_id = Hash::new_unique();
+        let original_parent_block_id = BlockId::new_unique();
         bs.parent_block_id = original_parent_block_id;
         bs.parent_for_double_merkle = Block {
             slot: bs.parent,
-            block_id: BlockId::from(bs.parent_block_id),
+            block_id: bs.parent_block_id,
         };
 
         let new_parent_slot = 7;
@@ -1495,7 +1423,7 @@ mod test {
         let component = BlockComponent::new_block_marker(VersionedBlockMarker::from_update_parent(
             solana_entry::block_component::UpdateParentV1 {
                 new_parent_slot,
-                new_parent_block_id: new_parent_block_id.to_hash(),
+                new_parent_block_id,
             },
         ));
         let mut stats = ProcessShredsStats::default();

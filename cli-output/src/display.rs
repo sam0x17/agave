@@ -8,7 +8,6 @@ use {
     chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc},
     console::style,
     indicatif::{ProgressBar, ProgressStyle},
-    solana_bincode::limited_deserialize,
     solana_cli_config::SettingType,
     solana_clock::UnixTimestamp,
     solana_hash::Hash,
@@ -16,14 +15,15 @@ use {
         VersionedMessage, compiled_instruction::CompiledInstruction, v0::MessageAddressTableLookup,
         v1,
     },
+    solana_packet::PACKET_DATA_WINCODE_CONFIG,
     solana_pubkey::Pubkey,
     solana_signature::Signature,
     solana_stake_interface as stake,
     solana_transaction::versioned::{TransactionVersion, VersionedTransaction},
-    solana_transaction_status::{
-        Rewards, UiReturnDataEncoding, UiTransactionReturnData, UiTransactionStatusMeta,
+    solana_transaction_status_client_types::{
+        Rewards, UiReturnDataEncoding, UiTransactionError, UiTransactionReturnData,
+        UiTransactionStatusMeta,
     },
-    solana_transaction_status_client_types::UiTransactionError,
     spl_memo_interface::{
         v1::id as spl_memo_v1_id, v3::id as spl_memo_v3_id, v4::id as spl_memo_v4_id,
     },
@@ -461,28 +461,30 @@ fn write_instruction<'a, W: io::Write>(
     if let AccountKeyType::Known(program_pubkey) = program_pubkey {
         if program_pubkey == &solana_vote_program::id() {
             if let Ok(vote_instruction) =
-                limited_deserialize::<solana_vote_program::vote_instruction::VoteInstruction>(
-                    &instruction.data,
-                    solana_packet::PACKET_DATA_SIZE as u64,
-                )
+                wincode::config::deserialize::<
+                    solana_vote_program::vote_instruction::VoteInstruction,
+                    _,
+                >(&instruction.data, PACKET_DATA_WINCODE_CONFIG)
             {
                 writeln!(w, "{prefix}  {vote_instruction:?}")?;
                 raw = false;
             }
         } else if program_pubkey == &stake::program::id() {
-            if let Ok(stake_instruction) = limited_deserialize::<stake::instruction::StakeInstruction>(
-                &instruction.data,
-                solana_packet::PACKET_DATA_SIZE as u64,
-            ) {
+            if let Ok(stake_instruction) =
+                wincode::config::deserialize::<stake::instruction::StakeInstruction, _>(
+                    &instruction.data,
+                    PACKET_DATA_WINCODE_CONFIG,
+                )
+            {
                 writeln!(w, "{prefix}  {stake_instruction:?}")?;
                 raw = false;
             }
         } else if program_pubkey == &solana_sdk_ids::system_program::id() {
             if let Ok(system_instruction) =
-                limited_deserialize::<solana_system_interface::instruction::SystemInstruction>(
-                    &instruction.data,
-                    solana_packet::PACKET_DATA_SIZE as u64,
-                )
+                wincode::config::deserialize::<
+                    solana_system_interface::instruction::SystemInstruction,
+                    _,
+                >(&instruction.data, PACKET_DATA_WINCODE_CONFIG)
             {
                 writeln!(w, "{prefix}  {system_instruction:?}")?;
                 raw = false;
@@ -583,7 +585,7 @@ fn write_rewards<W: io::Write>(
             let sign = if reward.lamports < 0 { "-" } else { "" };
             writeln!(
                 w,
-                "{}  {:<44}  {:^15}  {}◎{:<14.9}  ◎{:<18.9}",
+                "{}  {:<44}  {:^15}  {}◎{:<14.14}  ◎{:<18.18}",
                 prefix,
                 reward.pubkey,
                 if let Some(reward_type) = reward.reward_type {
@@ -796,11 +798,12 @@ mod test {
             v1::{self as v1_message, TransactionConfig},
         },
         solana_pubkey::Pubkey,
+        solana_reward_info::RewardType,
         solana_seed_derivable::SeedDerivable,
         solana_signer::Signer,
         solana_transaction::Transaction,
         solana_transaction_context::transaction::TransactionReturnData,
-        solana_transaction_status::{Reward, RewardType, TransactionStatusMeta},
+        solana_transaction_status_client_types::{Reward, TransactionStatusMeta},
         std::io::BufWriter,
     };
 
@@ -898,6 +901,7 @@ mod test {
             }),
             compute_units_consumed: Some(1234u64),
             cost_units: Some(5678),
+            loaded_accounts_data_size: Some(4096),
         };
 
         let output = {
@@ -946,6 +950,25 @@ Rewards:
     }
 
     #[test]
+    fn test_write_rewards_does_not_truncate_balances() {
+        let rewards: Rewards = vec![Reward {
+            pubkey: Pubkey::new_from_array([1u8; 32]).to_string(),
+            lamports: 1_234_567_891,
+            post_balance: 2_345_678_912,
+            reward_type: Some(RewardType::Staking),
+            commission: None,
+            commission_bps: None,
+        }];
+
+        let mut write_buffer = BufWriter::new(Vec::new());
+        write_rewards(&mut write_buffer, Some(&rewards), "").unwrap();
+        let output = String::from_utf8(write_buffer.into_inner().unwrap()).unwrap();
+
+        assert!(output.contains("◎1.234567891"), "{output}");
+        assert!(output.contains("◎2.345678912"), "{output}");
+    }
+
+    #[test]
     fn test_write_v0_transaction() {
         let versioned_tx = new_test_v0_transaction();
         let sigverify_status = CliSignatureVerificationStatus::verify_transaction(&versioned_tx);
@@ -979,6 +1002,7 @@ Rewards:
             }),
             compute_units_consumed: Some(2345u64),
             cost_units: Some(5678),
+            loaded_accounts_data_size: Some(4096),
         };
 
         let output = {
