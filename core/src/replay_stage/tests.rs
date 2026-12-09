@@ -863,6 +863,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
             None, None, None, None,
         ));
+    let session_completion_receiver = bank_forks.read().unwrap().session_completion_receiver();
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let child_bank = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
     blockstore_processor::set_alpenglow_ticks(
@@ -925,6 +926,13 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
                         TransactionError::SignatureFailure
                     ))
             );
+            // The bank is only completed once its transactions have finished executing. Like the
+            // replay loop, wait for the session completion notification after each pending poll.
+            while bank.poll_scheduler_session_ending().is_pending() {
+                session_completion_receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("scheduler session should end");
+            }
             ReplaySlotFromBlockstore {
                 is_slot_dead: false,
                 bank_slot: slot,
@@ -1535,10 +1543,7 @@ fn test_update_parent_restart() {
     assert_eq!(update_parent.slot, 4);
     assert_eq!(update_parent.cleared_bank_id, cleared_bank_id);
     assert_eq!(update_parent.parent_slot, slot_meta.parent_slot.unwrap());
-    assert_eq!(
-        update_parent.parent_block_id.to_hash(),
-        slot_meta.parent_block_id
-    );
+    assert_eq!(update_parent.parent_block_id, slot_meta.parent_block_id);
 }
 
 #[test_case(false; "transaction_status_connected")]
@@ -1705,7 +1710,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
 
@@ -1742,7 +1747,7 @@ fn test_update_parent_keeps_hard() {
     let slot = 1;
     let mut meta = blockstore.meta(slot).unwrap().unwrap();
     meta.parent_slot = Some(0);
-    meta.parent_block_id = Hash::new_unique();
+    meta.parent_block_id = BlockId::new_unique();
     meta.replay_fec_set_index = 10;
     blockstore.put_meta(slot, &meta).unwrap();
     blockstore.set_dead_slot(slot).unwrap();
