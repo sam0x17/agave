@@ -7344,6 +7344,7 @@ dependencies = [
  "solana-metrics",
  "solana-pubkey 4.4.0",
  "solana-runtime",
+ "solana-runtime-transaction",
  "solana-sha256-hasher",
  "solana-transaction",
  "thiserror 2.0.21",
