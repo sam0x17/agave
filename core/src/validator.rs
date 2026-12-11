@@ -99,7 +99,7 @@ use {
         quic_socket::{into_quic_socket, into_quic_sockets},
     },
     solana_poh::{
-        poh_recorder::PohRecorder, record_channels::record_channels,
+        poh_recorder::PohRecorder, record_channels::record_channels_with_leader_feed,
         transaction_recorder::TransactionRecorder,
     },
     solana_pubkey::Pubkey,
@@ -678,6 +678,7 @@ pub struct Validator {
     /// Keep the event directory alive even when no admin RPC metadata or event
     /// producers retain a handle yet.
     _event_system: EventSystem,
+    _leader_events: Option<crate::leader_events::LeaderEventService>,
     geyser_plugin_service: Option<GeyserPluginService>,
     /// Held for the lifetime of the validator so the dispatch thread keeps
     /// running. `None` when no loaded plugin opted into contact info
@@ -1080,11 +1081,13 @@ impl Validator {
                 exit.clone(),
             )
         };
-        let leader_transaction_notifier = geyser_plugin_service
+        let leader_events = crate::leader_events::LeaderEventService::new(&event_system)?;
+        let leader_transaction_notifier = leader_events
             .as_ref()
-            .and_then(GeyserPluginService::get_leader_transaction_notifier);
-        let (record_sender, record_receiver) = record_channels(
-            transaction_status_sender.is_some() || leader_transaction_notifier.is_some(),
+            .map(|service| service.notifier.clone());
+        let (record_sender, record_receiver) = record_channels_with_leader_feed(
+            transaction_status_sender.is_some(),
+            leader_transaction_notifier.clone(),
         );
         let mut transaction_recorder = TransactionRecorder::new(record_sender);
         transaction_recorder.leader_transaction_notifier = leader_transaction_notifier.clone();
@@ -1780,6 +1783,7 @@ impl Validator {
             bank_forks,
             blockstore,
             _event_system: event_system,
+            _leader_events: leader_events,
             geyser_plugin_service,
             _contact_info_notifier: contact_info_notifier,
             blockstore_metric_report_service,

@@ -8,7 +8,7 @@ use {
         ops::Range,
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     },
 };
@@ -94,7 +94,14 @@ pub struct DroppedLeaderNotifications {
 #[derive(Clone, Debug)]
 pub struct LeaderTransactionNotifier {
     sender: Sender<LeaderNotification>,
+    policy: Option<Arc<LeaderFeedPolicy>>,
     dropped: Arc<LeaderNotificationDropCounters>,
+}
+
+#[derive(Debug)]
+struct LeaderFeedPolicy {
+    enabled: AtomicBool,
+    active_bank: AtomicU64,
 }
 
 impl LeaderTransactionNotifier {
@@ -104,10 +111,48 @@ impl LeaderTransactionNotifier {
         (
             Self {
                 sender,
+                policy: None,
                 dropped: Arc::default(),
             },
             receiver,
         )
+    }
+
+    pub fn controlled_channel(
+        capacity: usize,
+        enabled: bool,
+    ) -> (Self, Receiver<LeaderNotification>) {
+        let (mut notifier, receiver) = Self::channel(capacity);
+        notifier.policy = Some(Arc::new(LeaderFeedPolicy {
+            enabled: AtomicBool::new(enabled),
+            active_bank: AtomicU64::new(u64::MAX),
+        }));
+        (notifier, receiver)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        if let Some(policy) = &self.policy {
+            policy.enabled.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    /// Sample the filter before opening the record channel for this bank. Starting
+    /// index tracking mid-bank would give observers incorrect transaction indices.
+    pub fn start_bank(&self, bank_id: BankId) {
+        if let Some(policy) = &self.policy {
+            let active = if policy.enabled.load(Ordering::Relaxed) {
+                bank_id
+            } else {
+                u64::MAX
+            };
+            policy.active_bank.store(active, Ordering::Release);
+        }
+    }
+
+    pub fn observes(&self, bank_id: BankId) -> bool {
+        self.policy
+            .as_ref()
+            .is_none_or(|policy| policy.active_bank.load(Ordering::Acquire) == bank_id)
     }
 
     pub fn dropped(&self) -> DroppedLeaderNotifications {
@@ -142,6 +187,9 @@ impl LeaderTransactionNotifier {
         &self,
         bank: LeaderBankNotification,
     ) -> Result<(), TrySendError<LeaderNotification>> {
+        if !self.observes(bank.bank_id) {
+            return Ok(());
+        }
         self.sender
             .try_send(LeaderNotification::Bank(bank))
             .inspect_err(|_| {

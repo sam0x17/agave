@@ -12,6 +12,7 @@ use {
     crate::poh_recorder::Record,
     crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
     solana_runtime::bank::BankId,
+    solana_runtime_transaction::leader_transaction_notifier::LeaderTransactionNotifier,
 };
 
 /// Create a channel pair for communicating [`Record`]s.
@@ -28,12 +29,25 @@ use {
 /// receiver can always process all sent records correctly without dropping any
 /// i.e. once sent records can be guaranteed to be recorded.
 pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, RecordReceiver) {
+    record_channels_with_leader_feed(track_transaction_indexes, None)
+}
+
+/// With no transaction-status sender, take the index lock only in banks selected for the feed.
+pub fn record_channels_with_leader_feed(
+    track_transaction_indexes: bool,
+    feed: Option<LeaderTransactionNotifier>,
+) -> (RecordSender, RecordReceiver) {
+    let conditional_feed = if track_transaction_indexes {
+        None
+    } else {
+        feed
+    };
     const CAPACITY: usize = BankIdAllowedInsertions::MAX_ALLOWED_INSERTIONS as usize;
     let (sender, receiver) = bounded(CAPACITY);
 
     // Begin in a shutdown state.
     let bank_id_allowed_insertions = BankIdAllowedInsertions::new_shutdown();
-    let transaction_indexes = if track_transaction_indexes {
+    let transaction_indexes = if track_transaction_indexes || conditional_feed.is_some() {
         Some(Arc::new(Mutex::new(0)))
     } else {
         None
@@ -45,6 +59,7 @@ pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, Record
             active_senders: active_senders.clone(),
             bank_id_allowed_insertions: bank_id_allowed_insertions.clone(),
             sender,
+            conditional_feed: conditional_feed.clone(),
             transaction_indexes: transaction_indexes.clone(),
         },
         RecordReceiver {
@@ -53,6 +68,7 @@ pub fn record_channels(track_transaction_indexes: bool) -> (RecordSender, Record
             bank_id_allowed_insertions,
             receiver,
             capacity: CAPACITY as u64,
+            conditional_feed,
             transaction_indexes,
         },
     )
@@ -82,19 +98,32 @@ pub struct RecordSender {
     bank_id_allowed_insertions: BankIdAllowedInsertions,
     sender: Sender<Record>,
     transaction_indexes: Option<Arc<Mutex<usize>>>,
+    conditional_feed: Option<LeaderTransactionNotifier>,
 }
 
 impl RecordSender {
     pub fn try_send(&self, record: Record) -> Result<Option<usize>, RecordSenderError> {
         let num_transactions = record.transactions.len();
         assert!(num_transactions > 0);
+        let mut indexes = self.transaction_indexes.as_ref();
+        if let Some(feed) = &self.conditional_feed {
+            // Restart publishes the bank's filter decision before opening the channel.
+            // Returning early also prevents a pre-restart sender from skipping its index lock.
+            let active = BankIdAllowedInsertions::bank_id(
+                self.bank_id_allowed_insertions.0.load(Ordering::Acquire),
+            );
+            if active == EncodedBankId::DISABLED {
+                return Err(RecordSenderError::Shutdown);
+            }
+            if active != EncodedBankId::new(record.bank_id) {
+                return Err(RecordSenderError::InactiveBankId);
+            }
+            if !feed.observes(record.bank_id.into()) {
+                indexes = None;
+            }
+        }
         loop {
-            // Grab lock on `transaction_indexes` here to ensure we are sending
-            // sequentially, ONLY if this exists.
-            let transaction_indexes = self
-                .transaction_indexes
-                .as_ref()
-                .map(|transaction_indexes| transaction_indexes.lock().unwrap());
+            let transaction_indexes = indexes.map(|indexes| indexes.lock().unwrap());
 
             // Get the current bank_id and allowed insertions.
             // If there are no allowed insertions, the channel is full - just return immediately.
@@ -173,6 +202,7 @@ pub struct RecordReceiver {
     receiver: Receiver<Record>,
     /// Optional monotonic transaction index shared with senders.
     transaction_indexes: Option<Arc<Mutex<usize>>>,
+    conditional_feed: Option<LeaderTransactionNotifier>,
 }
 
 impl RecordReceiver {
@@ -180,7 +210,12 @@ impl RecordReceiver {
     /// Returns None if this bank has not started recording, or tracking is disabled.
     /// Read after shutting down intake and waiting for in-flight commits for a terminal count.
     pub fn recorded_transaction_count(&self, bank_id: BankId) -> Option<usize> {
-        if self.recorded_bank_id != Some(bank_id) {
+        if self.recorded_bank_id != Some(bank_id)
+            || self
+                .conditional_feed
+                .as_ref()
+                .is_some_and(|feed| !feed.observes(bank_id.into()))
+        {
             return None;
         }
         self.transaction_indexes
@@ -385,6 +420,32 @@ mod tests {
             bank_id,
             transactions: vec![VersionedTransaction::default(); num_transactions],
             mixin: Hash::default(),
+        }
+    }
+
+    #[test]
+    fn index_tracking_follows_the_filter_at_bank_start() {
+        let (feed, _receiver) = LeaderTransactionNotifier::controlled_channel(1, false);
+        let (sender, mut records) = record_channels_with_leader_feed(false, Some(feed.clone()));
+        for (number, enabled) in [(1, false), (2, true), (3, false)] {
+            let bank = BankId::new(number);
+            feed.set_enabled(enabled);
+            feed.start_bank(number);
+            records.restart(bank);
+            // An admin filter update does not change the index policy mid-bank.
+            feed.set_enabled(!enabled);
+            for index in [0, 2] {
+                assert_eq!(
+                    sender.try_send(test_record(bank, 2)).unwrap(),
+                    enabled.then_some(index)
+                );
+            }
+            records.shutdown();
+            assert_eq!(records.drain_after_shutdown().count(), 2);
+            assert_eq!(
+                records.recorded_transaction_count(bank),
+                enabled.then_some(4)
+            );
         }
     }
 

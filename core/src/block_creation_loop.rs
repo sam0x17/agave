@@ -1531,6 +1531,7 @@ fn create_and_insert_leader_bank(
     }
 
     if let Some(notifier) = &ctx.leader_transaction_notifier {
+        notifier.start_bank(bank_id.into());
         let _ = notifier.notify_bank(LeaderBankNotification {
             slot,
             parent: parent_slot,

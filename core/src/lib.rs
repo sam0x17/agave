@@ -20,6 +20,7 @@ pub mod epoch_specs;
 pub mod fetch_stage;
 pub mod forwarding_stage;
 pub mod gen_keys;
+pub mod leader_events;
 pub mod repair;
 pub mod replay_stage;
 pub mod resource_limits;
