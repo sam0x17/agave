@@ -424,7 +424,8 @@ impl Consumer {
         let notifier = self
             .transaction_recorder
             .leader_transaction_notifier
-            .as_ref();
+            .as_ref()
+            .filter(|notifier| notifier.observes(bank.bank_id().into()));
         let leader_batch = notifier.map(|_| {
             let mut notification = LeaderTransactionBatch::new(
                 bank.slot(),
@@ -502,7 +503,7 @@ impl Consumer {
         if let Some((notifier, notification)) = notifier.zip(leader_batch) {
             if let (Ok(mut batch), Some(index)) = (notification, starting_transaction_index) {
                 batch.starting_index = index;
-                // Delivery is best effort. The notifier counts drops for the Geyser worker.
+                // Delivery is best effort. The notifier counts drops for the event stream.
                 let _ = notifier.notify_transactions(batch);
             } else if processed_counts.processed_transactions_count > 0 {
                 // A partial batch would give clients incorrect transaction indices.

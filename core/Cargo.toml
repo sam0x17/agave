@@ -157,7 +157,7 @@ solana-time-utils = { workspace = true }
 solana-tls-utils = { workspace = true }
 solana-tpu-client-next = { workspace = true }
 solana-transaction = { workspace = true }
-solana-transaction-error = { workspace = true }
+solana-transaction-error = { workspace = true, features = ["wincode"] }
 solana-transaction-status = { workspace = true }
 solana-turbine = { workspace = true }
 solana-unified-scheduler-logic = { workspace = true }
