@@ -22,7 +22,8 @@ use {
 /// Best-effort observations from this validator while it is producing a block.
 /// Match events by bank_id and reorder transactions by index. A bank may be abandoned.
 /// A consumer joining after Created needs another source for the missing prefix.
-#[event(max_serialized_size = 4224)]
+/// Allow 8 KiB of transaction data (SIMD-0742) plus 128 bytes for event fields and the execution error.
+#[event(max_serialized_size = 8320)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum LeaderEvent {
     Created {
@@ -315,12 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn maximum_wire_transaction_fits_the_event_cell() {
+    fn simd_0742_transaction_with_execution_error_fits_the_event_cell() {
         let event = LeaderEvent::Transaction {
             slot: u64::MAX,
             bank_id: u64::MAX,
             index: u64::MAX,
-            wire_transaction: vec![0xff; solana_message::v1::MAX_TRANSACTION_SIZE],
+            wire_transaction: vec![0xff; 8192],
             error: wincode::serialize(&TransactionError::InstructionError(
                 1,
                 solana_instruction_error::InstructionError::Custom(u32::MAX),
