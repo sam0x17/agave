@@ -8,25 +8,22 @@
 //! ## Account Layout
 //!
 //! The header contains version, entry count, snapshot epoch and total stake,
-//! followed by eight zero bytes. Each 264-byte entry contains vote and node keys,
-//! stake, reward counters, commissions, signer index, BLS key, latest vote/root,
+//! followed by eight zero bytes. Each 248-byte entry contains vote and node keys,
+//! stake, reward counters, commissions, signer index, BLS key,
 //! pending rewards, collectors and WGS84 ECEF location. Offsets match SIMD-0676.
 //!
-//! Version 1 has immutable field meanings and layout, including zero padding.
+//! Each version has immutable field meanings and layout, including zero padding.
 //! Reusing padding or changing a field requires a new format version.
 //!
-//! Entries have a fixed stride of 264 bytes and begin after the 32-byte header.
+//! Version 2 entries have a fixed stride of 248 bytes and begin after the 32-byte header.
 //! Commission fields preserve raw vote-account v4 values, including values above
 //! 10,000. Pre-v4 states use the legacy inflation commission times 100 and a
 //! block-revenue commission of 10,000, following SIMD-0185.
 
-use {
-    solana_clock::{Epoch, Slot},
-    solana_pubkey::Pubkey,
-};
+use {solana_clock::Epoch, solana_pubkey::Pubkey};
 
 /// Current format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Number of snapshot accounts retained: the current epoch and seven previous epochs.
 pub const RETAINED_EPOCHS: Epoch = 8;
@@ -42,7 +39,7 @@ pub const BLS_PUBKEY_COMPRESSED_SIZE: usize = 48;
 pub const UNRANKED: u16 = u16::MAX;
 
 /// Size of one serialized entry in bytes.
-pub const ENTRY_SIZE: usize = 264;
+pub const ENTRY_SIZE: usize = 248;
 
 /// Maximum admitted vote accounts under SIMD-0357.
 pub const MAX_ENTRIES: usize = 2_000;
@@ -56,18 +53,27 @@ const ENTRY_INFLATION_REWARDS_COMMISSION_BPS_OFFSET: usize = 80;
 const ENTRY_BLOCK_REVENUE_COMMISSION_BPS_OFFSET: usize = 82;
 const ENTRY_BLS_SIGNER_INDEX_OFFSET: usize = 84;
 const ENTRY_BLS_PUBKEY_COMPRESSED_OFFSET: usize = 96;
-const ENTRY_LATEST_VOTE_OFFSET: usize = 144;
-const ENTRY_ROOT_SLOT_OFFSET: usize = 152;
-const ENTRY_PENDING_DELEGATOR_REWARDS_OFFSET: usize = 160;
-const ENTRY_LAST_REWARD_EPOCH_OFFSET: usize = 168;
-const ENTRY_PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET: usize = 176;
-const ENTRY_INFLATION_REWARDS_COLLECTOR_OFFSET: usize = 184;
-const ENTRY_BLOCK_REVENUE_COLLECTOR_OFFSET: usize = 216;
-const ENTRY_LOCATION_OFFSET: usize = 248;
+// Both formats end with the same 104 bytes. The unreleased V1 layout carried
+// two additional slots between the BLS key and this suffix.
+const SUFFIX_SIZE: usize = 104;
+const PENDING_DELEGATOR_REWARDS_OFFSET: usize = 0;
+const LAST_REWARD_EPOCH_OFFSET: usize = 8;
+const PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET: usize = 16;
+const INFLATION_REWARDS_COLLECTOR_OFFSET: usize = 24;
+const BLOCK_REVENUE_COLLECTOR_OFFSET: usize = 56;
+const LOCATION_OFFSET: usize = 88;
 
-fn serialized_len(num_entries: usize) -> Option<usize> {
+fn entry_size(version: u32) -> Option<usize> {
+    match version {
+        1 => Some(264),
+        VERSION => Some(ENTRY_SIZE),
+        _ => None,
+    }
+}
+
+fn serialized_len(num_entries: usize, entry_size: usize) -> Option<usize> {
     num_entries
-        .checked_mul(ENTRY_SIZE)?
+        .checked_mul(entry_size)?
         .checked_add(HEADER_SIZE)
 }
 
@@ -111,10 +117,6 @@ pub struct EpochStakesEntry {
     /// Compressed BLS public key from vote account v4. All zeroes when the
     /// vote account does not have a BLS key.
     pub bls_pubkey_compressed: [u8; BLS_PUBKEY_COMPRESSED_SIZE],
-    /// Last voted slot at the snapshot, encoded as `u64::MAX` when absent.
-    pub latest_vote: Option<Slot>,
-    /// Root slot at the snapshot, encoded as `u64::MAX` when absent.
-    pub root_slot: Option<Slot>,
     /// Pending delegator rewards before the boundary sweep.
     pub pending_delegator_rewards: u64,
     /// Epoch of the latest recorded reward tuple, absent for an empty history.
@@ -151,8 +153,8 @@ pub fn serialize_epoch_stakes(entries: &[EpochStakesEntry], epoch: Epoch) -> Vec
         })
         .expect("epoch stakes total overflow");
 
-    let data_len =
-        serialized_len(num_entries).expect("epoch stakes account size must fit in usize");
+    let data_len = serialized_len(num_entries, ENTRY_SIZE)
+        .expect("epoch stakes account size must fit in usize");
     let num_entries = u32::try_from(num_entries).expect("epoch stakes entry count must fit in u32");
     let mut data = vec![0u8; data_len];
 
@@ -207,49 +209,41 @@ pub fn serialize_epoch_stakes(entries: &[EpochStakesEntry], epoch: Epoch) -> Vec
             ENTRY_BLS_PUBKEY_COMPRESSED_OFFSET,
             &entry.bls_pubkey_compressed,
         );
+        let suffix = entry_data.last_chunk_mut::<SUFFIX_SIZE>().unwrap();
         write_bytes(
-            entry_data,
-            ENTRY_LATEST_VOTE_OFFSET,
-            &entry.latest_vote.unwrap_or(Slot::MAX).to_le_bytes(),
-        );
-        write_bytes(
-            entry_data,
-            ENTRY_ROOT_SLOT_OFFSET,
-            &entry.root_slot.unwrap_or(Slot::MAX).to_le_bytes(),
-        );
-        write_bytes(
-            entry_data,
-            ENTRY_PENDING_DELEGATOR_REWARDS_OFFSET,
+            suffix,
+            PENDING_DELEGATOR_REWARDS_OFFSET,
             &entry.pending_delegator_rewards.to_le_bytes(),
         );
         write_bytes(
-            entry_data,
-            ENTRY_LAST_REWARD_EPOCH_OFFSET,
+            suffix,
+            LAST_REWARD_EPOCH_OFFSET,
             &entry.last_reward_epoch.unwrap_or(Epoch::MAX).to_le_bytes(),
         );
         write_bytes(
-            entry_data,
-            ENTRY_PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET,
+            suffix,
+            PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET,
             &entry.previous_accumulated_lamports.to_le_bytes(),
         );
         write_bytes(
-            entry_data,
-            ENTRY_INFLATION_REWARDS_COLLECTOR_OFFSET,
+            suffix,
+            INFLATION_REWARDS_COLLECTOR_OFFSET,
             entry.inflation_rewards_collector.as_ref(),
         );
         write_bytes(
-            entry_data,
-            ENTRY_BLOCK_REVENUE_COLLECTOR_OFFSET,
+            suffix,
+            BLOCK_REVENUE_COLLECTOR_OFFSET,
             entry.block_revenue_collector.as_ref(),
         );
-        for (coordinate, bytes) in entry
-            .location
-            .iter()
-            .zip(entry_data[248..260].as_chunks_mut::<4>().0.iter_mut())
-        {
+        for (coordinate, bytes) in entry.location.iter().zip(
+            suffix[LOCATION_OFFSET..LOCATION_OFFSET + 12]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut(),
+        ) {
             bytes.copy_from_slice(&coordinate.to_le_bytes());
         }
-        // Padding bytes [86..96] and [260..264] left as zero.
+        // Padding bytes [86..96] and [244..248] left as zero.
     }
 
     data
@@ -273,14 +267,12 @@ pub fn deserialize_header(data: &[u8]) -> Option<EpochStakesHeader> {
         return None;
     }
     let version = u32::from_le_bytes(data[0..4].try_into().ok()?);
-    if version != VERSION {
-        return None;
-    }
+    let entry_size = entry_size(version)?;
     let num_entries = u32::from_le_bytes(data[4..8].try_into().ok()?);
     let epoch = u64::from_le_bytes(data[8..16].try_into().ok()?);
     let total_stake = u64::from_le_bytes(data[16..24].try_into().ok()?);
 
-    let expected_len = serialized_len(num_entries as usize)?;
+    let expected_len = serialized_len(num_entries as usize, entry_size)?;
     if data.len() != expected_len || num_entries as usize > MAX_ENTRIES || data[24..32] != [0; 8] {
         return None;
     }
@@ -297,17 +289,19 @@ fn read_pubkey(data: &[u8], offset: usize) -> Option<Pubkey> {
     Some(Pubkey::from(read_array(data, offset)?))
 }
 
-/// Look up an entry by index.
+/// Read the fields common to V1 and V2 from an entry at the given index.
 pub fn get_entry(data: &[u8], index: usize) -> Option<EpochStakesEntry> {
     let header = deserialize_header(data)?;
     if index >= header.num_entries as usize {
         return None;
     }
 
-    let start = index.checked_mul(ENTRY_SIZE)?.checked_add(HEADER_SIZE)?;
-    let end = start.checked_add(ENTRY_SIZE)?;
+    let entry_size = entry_size(header.version)?;
+    let start = index.checked_mul(entry_size)?.checked_add(HEADER_SIZE)?;
+    let end = start.checked_add(entry_size)?;
     let entry_data = data.get(start..end)?;
-    if entry_data[86..96] != [0; 10] || entry_data[260..264] != [0; 4] {
+    let suffix = entry_data.last_chunk::<SUFFIX_SIZE>()?;
+    if entry_data[86..96] != [0; 10] || suffix[100..] != [0; 4] {
         return None;
     }
     let vote_pubkey = read_pubkey(entry_data, ENTRY_VOTE_PUBKEY_OFFSET)?;
@@ -326,8 +320,6 @@ pub fn get_entry(data: &[u8], index: usize) -> Option<EpochStakesEntry> {
     let bls_signer_index =
         u16::from_le_bytes(read_array(entry_data, ENTRY_BLS_SIGNER_INDEX_OFFSET)?);
     let bls_pubkey_compressed = read_array(entry_data, ENTRY_BLS_PUBKEY_COMPRESSED_OFFSET)?;
-    let latest_vote = u64::from_le_bytes(read_array(entry_data, ENTRY_LATEST_VOTE_OFFSET)?);
-    let root_slot = u64::from_le_bytes(read_array(entry_data, ENTRY_ROOT_SLOT_OFFSET)?);
 
     Some(EpochStakesEntry {
         vote_pubkey,
@@ -338,29 +330,24 @@ pub fn get_entry(data: &[u8], index: usize) -> Option<EpochStakesEntry> {
         block_revenue_commission_bps,
         bls_signer_index,
         bls_pubkey_compressed,
-        latest_vote: (latest_vote != Slot::MAX).then_some(latest_vote),
-        root_slot: (root_slot != Slot::MAX).then_some(root_slot),
         pending_delegator_rewards: u64::from_le_bytes(read_array(
-            entry_data,
-            ENTRY_PENDING_DELEGATOR_REWARDS_OFFSET,
+            suffix,
+            PENDING_DELEGATOR_REWARDS_OFFSET,
         )?),
         last_reward_epoch: {
-            let epoch = u64::from_le_bytes(read_array(entry_data, ENTRY_LAST_REWARD_EPOCH_OFFSET)?);
+            let epoch = u64::from_le_bytes(read_array(suffix, LAST_REWARD_EPOCH_OFFSET)?);
             (epoch != Epoch::MAX).then_some(epoch)
         },
         previous_accumulated_lamports: u64::from_le_bytes(read_array(
-            entry_data,
-            ENTRY_PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET,
+            suffix,
+            PREVIOUS_ACCUMULATED_LAMPORTS_OFFSET,
         )?),
-        inflation_rewards_collector: read_pubkey(
-            entry_data,
-            ENTRY_INFLATION_REWARDS_COLLECTOR_OFFSET,
-        )?,
-        block_revenue_collector: read_pubkey(entry_data, ENTRY_BLOCK_REVENUE_COLLECTOR_OFFSET)?,
+        inflation_rewards_collector: read_pubkey(suffix, INFLATION_REWARDS_COLLECTOR_OFFSET)?,
+        block_revenue_collector: read_pubkey(suffix, BLOCK_REVENUE_COLLECTOR_OFFSET)?,
         location: [
-            i32::from_le_bytes(read_array(entry_data, ENTRY_LOCATION_OFFSET)?),
-            i32::from_le_bytes(read_array(entry_data, ENTRY_LOCATION_OFFSET + 4)?),
-            i32::from_le_bytes(read_array(entry_data, ENTRY_LOCATION_OFFSET + 8)?),
+            i32::from_le_bytes(read_array(suffix, LOCATION_OFFSET)?),
+            i32::from_le_bytes(read_array(suffix, LOCATION_OFFSET + 4)?),
+            i32::from_le_bytes(read_array(suffix, LOCATION_OFFSET + 8)?),
         ],
     })
 }
@@ -407,8 +394,6 @@ mod tests {
             block_revenue_commission_bps: 10_000 - u16::from(seed) * 100,
             bls_signer_index: u16::from(seed),
             bls_pubkey_compressed: [seed; BLS_PUBKEY_COMPRESSED_SIZE],
-            latest_vote: Some(u64::from(seed) * 10),
-            root_slot: Some(u64::from(seed)),
             pending_delegator_rewards: 123,
             last_reward_epoch: Some(5),
             previous_accumulated_lamports: 17,
@@ -486,8 +471,8 @@ mod tests {
     fn test_account_size_mainnet_scale() {
         let num_validators = 2000;
         let expected_size = HEADER_SIZE + num_validators * ENTRY_SIZE;
-        // 32 + 528_000 = 528_032 bytes, about 516 KiB.
-        assert_eq!(expected_size, 528_032);
+        // 32 + 496_000 = 496_032 bytes, about 484 KiB.
+        assert_eq!(expected_size, 496_032);
         assert!(expected_size < 10 * 1024 * 1024);
     }
 
@@ -506,7 +491,7 @@ mod tests {
             ..make_entry(3, 0x0807_0605_0403_0201)
         };
         let data = serialize_epoch_stakes(&[entry], 100);
-        assert_eq!(data.len(), 296);
+        assert_eq!(data.len(), 280);
         assert_eq!(&data[8..16], &100u64.to_le_bytes());
         let row = &data[32..];
         assert_eq!(&row[0..32], entry.vote_pubkey.as_ref());
@@ -518,17 +503,15 @@ mod tests {
         assert_eq!(&row[84..86], &3u16.to_le_bytes());
         assert_eq!(&row[86..96], &[0; 10]);
         assert_eq!(&row[96..144], &entry.bls_pubkey_compressed);
-        assert_eq!(&row[144..152], &30u64.to_le_bytes());
-        assert_eq!(&row[152..160], &3u64.to_le_bytes());
-        assert_eq!(&row[160..168], &123u64.to_le_bytes());
-        assert_eq!(&row[168..176], &5u64.to_le_bytes());
-        assert_eq!(&row[176..184], &17u64.to_le_bytes());
-        assert_eq!(&row[184..216], entry.inflation_rewards_collector.as_ref());
-        assert_eq!(&row[216..248], entry.block_revenue_collector.as_ref());
-        assert_eq!(&row[248..252], &(-1i32).to_le_bytes());
-        assert_eq!(&row[252..256], &2i32.to_le_bytes());
-        assert_eq!(&row[256..260], &(-3i32).to_le_bytes());
-        assert_eq!(&row[260..264], &[0; 4]);
+        assert_eq!(&row[144..152], &123u64.to_le_bytes());
+        assert_eq!(&row[152..160], &5u64.to_le_bytes());
+        assert_eq!(&row[160..168], &17u64.to_le_bytes());
+        assert_eq!(&row[168..200], entry.inflation_rewards_collector.as_ref());
+        assert_eq!(&row[200..232], entry.block_revenue_collector.as_ref());
+        assert_eq!(&row[232..236], &(-1i32).to_le_bytes());
+        assert_eq!(&row[236..240], &2i32.to_le_bytes());
+        assert_eq!(&row[240..244], &(-3i32).to_le_bytes());
+        assert_eq!(&row[244..248], &[0; 4]);
         assert_eq!(get_entry(&data, 0), Some(entry));
 
         let mut trailing = data;
@@ -537,26 +520,21 @@ mod tests {
     }
 
     #[test]
-    fn test_optional_health_slots_distinguish_absence_from_zero() {
-        for latest_vote in [None, Some(0), Some(Slot::MAX - 1)] {
-            for root_slot in [None, Some(0), Some(Slot::MAX - 1)] {
-                let entry = EpochStakesEntry {
-                    latest_vote,
-                    root_slot,
-                    ..make_entry(1, 100)
-                };
-                let data = serialize_epoch_stakes(&[entry], 1);
-                assert_eq!(
-                    &data[176..184],
-                    &latest_vote.unwrap_or(Slot::MAX).to_le_bytes()
-                );
-                assert_eq!(
-                    &data[184..192],
-                    &root_slot.unwrap_or(Slot::MAX).to_le_bytes()
-                );
-                assert_eq!(get_entry(&data, 0), Some(entry));
-            }
+    fn test_read_v1_prototype_entries() {
+        let entries = [make_entry(1, 100), make_entry(2, 200)];
+        let current = serialize_epoch_stakes(&entries, 1);
+        let mut old = current[..HEADER_SIZE].to_vec();
+        old[..4].copy_from_slice(&1u32.to_le_bytes());
+        for row in current[HEADER_SIZE..].as_chunks::<ENTRY_SIZE>().0 {
+            old.extend_from_slice(&row[..144]);
+            old.extend_from_slice(&52u64.to_le_bytes());
+            old.extend_from_slice(&40u64.to_le_bytes());
+            old.extend_from_slice(&row[144..]);
         }
+        assert_eq!(deserialize_header(&old).unwrap().version, 1);
+        assert_eq!(get_all_entries(&old).unwrap(), entries);
+        old[0..4].copy_from_slice(&VERSION.to_le_bytes());
+        assert!(get_all_entries(&old).is_none());
     }
 
     #[test]
@@ -568,8 +546,6 @@ mod tests {
         // u64 fields are 8-byte aligned.
         assert_eq!(ENTRY_DELEGATED_STAKE_OFFSET % 8, 0);
         assert_eq!(ENTRY_ACCUMULATED_LAMPORTS_OFFSET % 8, 0);
-        assert_eq!(ENTRY_LATEST_VOTE_OFFSET % 8, 0);
-        assert_eq!(ENTRY_ROOT_SLOT_OFFSET % 8, 0);
         // u16 fields are 2-byte aligned.
         assert_eq!(ENTRY_INFLATION_REWARDS_COMMISSION_BPS_OFFSET % 2, 0);
         assert_eq!(ENTRY_BLOCK_REVENUE_COMMISSION_BPS_OFFSET % 2, 0);
@@ -586,7 +562,7 @@ mod tests {
         for offset in [
             24,
             HEADER_SIZE + 86,
-            HEADER_SIZE + 260,
+            HEADER_SIZE + 244,
             HEADER_SIZE + ENTRY_SIZE + 86,
         ] {
             let mut invalid = valid.clone();
@@ -620,7 +596,7 @@ mod tests {
         };
         let data = serialize_epoch_stakes(&[entry], 1);
         assert_eq!(get_all_entries(&data), Some(vec![entry]));
-        assert_eq!(&data[32 + 168..32 + 176], &u64::MAX.to_le_bytes());
+        assert_eq!(&data[32 + 152..32 + 160], &u64::MAX.to_le_bytes());
         let mut inconsistent = data;
         inconsistent[32 + 72] = 1;
         assert!(get_all_entries(&inconsistent).is_none());

@@ -122,8 +122,6 @@ fn snapshot_entries(epoch_stakes: &VersionedEpochStakes, alpenglow: bool) -> Vec
                 bls_pubkey_compressed: view
                     .bls_pubkey_compressed()
                     .unwrap_or([0; BLS_PUBKEY_COMPRESSED_SIZE]),
-                latest_vote: view.last_voted_slot(),
-                root_slot: view.root_slot(),
                 pending_delegator_rewards: view.pending_delegator_rewards(),
                 last_reward_epoch: reward.map(|item| item.epoch()),
                 previous_accumulated_lamports: reward.map_or(0, |item| item.prev_lamports()),
@@ -189,11 +187,12 @@ pub(crate) fn restore_epoch_stakes(
         };
         let header = stakes_format::deserialize_header(account.data())
             .ok_or(RestoreError::Invalid(epoch))?;
-        let entries =
-            stakes_format::get_all_entries(account.data()).ok_or(RestoreError::Invalid(epoch))?;
-        if header.epoch != epoch || account.executable() {
+        if header.version != stakes_format::VERSION || header.epoch != epoch || account.executable()
+        {
             return Err(RestoreError::Invalid(epoch));
         }
+        let entries =
+            stakes_format::get_all_entries(account.data()).ok_or(RestoreError::Invalid(epoch))?;
         let legacy = legacy.ok_or(RestoreError::MissingLegacy(epoch))?;
         let mut expected = snapshot_entries(legacy, bank.feature_set.snapshot().alpenglow);
         expected.sort_by_key(|entry| entry.vote_pubkey);
@@ -249,19 +248,16 @@ fn restore_vote_account(entry: &EpochStakesEntry, legacy: &VoteAccount) -> Optio
             state.bls_pubkey_compressed = state
                 .bls_pubkey_compressed
                 .map(|_| entry.bls_pubkey_compressed);
-            state.root_slot = entry.root_slot;
             &mut state.epoch_credits
         }
         VoteStateVersions::V3(state) => {
             state.node_pubkey = entry.node_pubkey;
             state.commission = u8::try_from(entry.inflation_rewards_commission_bps / 100).ok()?;
-            state.root_slot = entry.root_slot;
             &mut state.epoch_credits
         }
         VoteStateVersions::V1_14_11(state) => {
             state.node_pubkey = entry.node_pubkey;
             state.commission = u8::try_from(entry.inflation_rewards_commission_bps / 100).ok()?;
-            state.root_slot = entry.root_slot;
             &mut state.epoch_credits
         }
         VoteStateVersions::Uninitialized => return None,
@@ -406,8 +402,7 @@ mod tests {
         );
         assert_eq!(entry.block_revenue_collector, expected_block_collector);
         assert_eq!(entry.location, [0; 3]);
-        assert_eq!(entry.latest_vote, Some(15));
-        assert_eq!(entry.root_slot, Some(10));
+
         assert!(bank.get_account(&epoch_stakes_address(0)).is_none());
         assert_eq!(
             bank.epoch_vote_accounts(1).unwrap()[&vote_pubkey]
@@ -431,6 +426,14 @@ mod tests {
         bank.store_account(&vote_pubkey, &live_account);
         update_on_chain_epoch_stakes(&bank);
         assert_eq!(bank.get_account(&address).unwrap().data(), snapshot.data());
+        // The published entry omits health slots. Restore keeps the historical
+        // vote account from the manifest, even after the live vote changed.
+        let restored = restore_epoch_stakes(&bank).unwrap();
+        let view = restored[&2].stakes().vote_accounts().as_ref()[&vote_pubkey]
+            .1
+            .vote_state_view();
+        assert_eq!(view.last_voted_slot(), Some(15));
+        assert_eq!(view.root_slot(), Some(10));
     }
 
     #[test]
@@ -837,8 +840,7 @@ mod tests {
                 view.block_revenue_commission()
             );
             assert_eq!(entry.accumulated_lamports, view.accumulated_lamports());
-            assert_eq!(entry.latest_vote, view.last_voted_slot());
-            assert_eq!(entry.root_slot, view.root_slot());
+
             assert_eq!(entry.bls_signer_index, 0);
             assert_eq!(
                 entry.bls_pubkey_compressed,
@@ -941,11 +943,32 @@ mod tests {
         let address = epoch_stakes_address(1);
         let original = bank.get_account(&address).unwrap();
         assert!(restore_epoch_stakes(&bank).is_ok());
+        // This bank requires V2 even when the common fields match a valid V1 row.
+        let mut old_data = original.data().to_vec();
+        assert_eq!(
+            old_data.len(),
+            stakes_format::HEADER_SIZE + stakes_format::ENTRY_SIZE
+        );
+        old_data[..4].copy_from_slice(&1u32.to_le_bytes());
+        let health_offset = stakes_format::HEADER_SIZE + 144;
+        old_data.splice(health_offset..health_offset, [0xff; 16]);
+        assert_eq!(
+            stakes_format::get_all_entries(&old_data).unwrap(),
+            stakes_format::get_all_entries(original.data()).unwrap()
+        );
+        let mut old = original.clone();
+        old.set_data_from_slice(&old_data);
+        bank.store_account(&address, &old);
+        assert!(matches!(
+            restore_epoch_stakes(&bank),
+            Err(RestoreError::Invalid(1))
+        ));
+
         // Cover version, length, epoch, total, both padding areas and every
         // published field, including fields absent from current vote states.
         for offset in [
-            0, 4, 8, 16, 24, 32, 64, 96, 104, 112, 114, 116, 118, 128, 176, 184, 192, 200, 208,
-            216, 248, 280, 292,
+            0, 4, 8, 16, 24, 32, 64, 96, 104, 112, 114, 116, 118, 128, 176, 184, 192, 200, 232,
+            264, 276,
         ] {
             let mut invalid = original.clone();
             let mut data = invalid.data().to_vec();
