@@ -18,8 +18,9 @@ use {
         },
         transaction_batch::{OwnedOrBorrowed, TransactionBatch},
     },
-    solana_runtime_transaction::transaction_with_meta::{
-        StaticMessageWithMeta, TransactionWithMeta,
+    solana_runtime_transaction::{
+        leader_transaction_notifier::LeaderTransactionBatch,
+        transaction_with_meta::{StaticMessageWithMeta, TransactionWithMeta},
     },
     solana_svm::{
         account_loader::{TransactionCheckResult, fee_payer_load_filter, validate_fee_payer},
@@ -420,6 +421,28 @@ impl Consumer {
             processed_transactions
         });
 
+        let notifier = self
+            .transaction_recorder
+            .leader_transaction_notifier
+            .as_ref();
+        let leader_batch = notifier.map(|_| {
+            let mut notification = LeaderTransactionBatch::new(
+                bank.slot(),
+                bank.bank_id().into(),
+                processed_transactions.len(),
+                (entry_bytes - SERIALIZED_ENTRIES_OVERHEAD) as usize,
+            );
+            for (result, transaction) in processing_results
+                .iter()
+                .zip(batch.sanitized_transactions())
+            {
+                if result.was_processed() {
+                    notification.push(transaction, result.flattened_result())?;
+                }
+            }
+            Ok::<_, wincode::WriteError>(notification)
+        });
+
         // Handoff from the execution guard to the traditional freeze lock before recording. A
         // normal freeze only waits for this record/commit section, while bank retirement first
         // waits for execution guards and then for this lock.
@@ -474,6 +497,17 @@ impl Consumer {
                 execute_and_commit_timings,
                 error_counters,
             };
+        }
+
+        if let Some((notifier, notification)) = notifier.zip(leader_batch) {
+            if let (Ok(mut batch), Some(index)) = (notification, starting_transaction_index) {
+                batch.starting_index = index;
+                // Delivery is best effort. The notifier counts drops for the Geyser worker.
+                let _ = notifier.notify_transactions(batch);
+            } else if processed_counts.processed_transactions_count > 0 {
+                // A partial batch would give clients incorrect transaction indices.
+                notifier.record_dropped_transactions(processed_counts.processed_transactions_count);
+            }
         }
 
         let (commit_time_us, commit_transaction_statuses) =
@@ -762,6 +796,154 @@ mod tests {
         bank.store_account(&account_address, &account);
 
         account
+    }
+
+    #[test]
+    fn test_leader_notifications_without_transaction_status_sender() {
+        use solana_runtime_transaction::leader_transaction_notifier::{
+            LeaderNotification, LeaderTransactionNotifier,
+        };
+        let TestFrame {
+            mint_keypair,
+            bank,
+            bank_forks: _bank_forks,
+            mut consumer,
+            ..
+        } = setup_test(None);
+        let (record_sender, mut records) = record_channels(true);
+        records.restart(bank.bank_id());
+        consumer.transaction_recorder = TransactionRecorder::new(record_sender);
+        let (notifier, notifications) = LeaderTransactionNotifier::channel(8);
+        consumer.transaction_recorder.leader_transaction_notifier = Some(notifier);
+        let recipient = Pubkey::new_unique();
+        // The rejected transaction must not consume an index.
+        let original = vec![
+            system_transaction::transfer(
+                &mint_keypair,
+                &recipient,
+                1,
+                bank.confirmed_last_blockhash(),
+            ),
+            system_transaction::transfer(&mint_keypair, &recipient, 2, Hash::new_unique()),
+            system_transaction::transfer(
+                &mint_keypair,
+                &recipient,
+                u64::MAX,
+                bank.confirmed_last_blockhash(),
+            ),
+        ];
+        let transactions = sanitize_transactions(original.clone());
+        let output = consumer.process_and_record_transactions(&bank, &transactions);
+        assert!(
+            output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_ok()
+        );
+        let expected_transactions = [
+            (
+                wincode::serialize(&VersionedTransaction::from(original[0].clone())).unwrap(),
+                true,
+            ),
+            (
+                wincode::serialize(&VersionedTransaction::from(original[2].clone())).unwrap(),
+                false,
+            ),
+        ];
+        assert_matches!(
+            notifications.try_recv().unwrap(),
+            LeaderNotification::Transactions(batch)
+                if batch.bank_id == u64::from(bank.bank_id())
+                    && batch.starting_index == 0
+                    && batch.transactions().map(|(bytes, status)| (bytes, status.is_ok())).eq(
+                        expected_transactions.iter().map(|(bytes, success)| (bytes.as_slice(), *success))
+                    )
+        );
+        assert!(notifications.is_empty());
+
+        // A recorder rejection must not leak a successful execution observation.
+        records.shutdown();
+        let transactions = sanitize_transactions(vec![system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            3,
+            bank.confirmed_last_blockhash(),
+        )]);
+        let output = consumer.process_and_record_transactions(&bank, &transactions);
+        assert!(
+            output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_err()
+        );
+        assert!(notifications.is_empty());
+    }
+
+    #[test_case(true, 0; "full channel")]
+    #[test_case(false, 1; "index tracking disabled")]
+    fn test_leader_notifications_rollback_and_loss(track_indices: bool, capacity: usize) {
+        use solana_runtime_transaction::leader_transaction_notifier::{
+            DroppedLeaderNotifications, LeaderTransactionNotifier,
+        };
+        let TestFrame {
+            mint_keypair,
+            bank,
+            bank_forks: _bank_forks,
+            mut consumer,
+            ..
+        } = setup_test(None);
+        let (record_sender, mut records) = record_channels(track_indices);
+        records.restart(bank.bank_id());
+        consumer.transaction_recorder = TransactionRecorder::new(record_sender);
+        let (notifier, notifications) = LeaderTransactionNotifier::channel(capacity);
+        consumer.transaction_recorder.leader_transaction_notifier = Some(notifier.clone());
+        let recipient = Pubkey::new_unique();
+        let transactions = sanitize_transactions(vec![
+            system_transaction::transfer(
+                &mint_keypair,
+                &recipient,
+                1,
+                bank.confirmed_last_blockhash(),
+            ),
+            system_transaction::transfer(&mint_keypair, &recipient, 2, Hash::new_unique()),
+        ]);
+        let output = consumer.process_and_record_transactions_with_pre_results(
+            &bank,
+            &transactions,
+            vec![Ok(()), Err(TransactionError::BlockhashNotFound)].into_iter(),
+            &ExecutionFlags {
+                simulate: false,
+                drop_on_failure: true,
+                all_or_nothing: true,
+            },
+        );
+        assert_eq!(
+            output
+                .execute_and_commit_transactions_output
+                .transaction_counts
+                .processed_count,
+            0
+        );
+        assert!(notifications.is_empty());
+        assert_eq!(notifier.dropped(), DroppedLeaderNotifications::default());
+        assert_eq!(bank.get_balance(&recipient), 0);
+
+        let output = consumer.process_and_record_transactions(&bank, &transactions[..1]);
+        assert!(
+            output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_ok()
+        );
+        assert_eq!(bank.get_balance(&recipient), 1);
+        assert!(notifications.is_empty());
+        assert_eq!(
+            notifier.dropped(),
+            DroppedLeaderNotifications {
+                transactions: 1,
+                bank_statuses: 0
+            }
+        );
     }
 
     #[test]

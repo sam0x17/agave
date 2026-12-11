@@ -9365,6 +9365,7 @@ dependencies = [
  "solana-poh",
  "solana-pubkey 4.4.0",
  "solana-runtime",
+ "solana-runtime-transaction",
  "solana-sha256-hasher",
  "solana-signer",
  "solana-system-transaction",

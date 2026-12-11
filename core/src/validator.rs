@@ -1528,6 +1528,7 @@ impl Validator {
             .map(|service| service.sender_cloned());
 
         let block_creation_loop_config = BlockCreationLoopConfig {
+            leader_transaction_notifier: None,
             exit: exit.clone(),
             bank_forks: bank_forks.clone(),
             alpenglow_slot_clock: alpenglow_slot_clock.clone(),
