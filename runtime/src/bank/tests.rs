@@ -5348,7 +5348,7 @@ fn test_bank_hash_consistency(on_chain_epoch_stakes: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if on_chain_epoch_stakes {
-                    "9TcNkzFMdqqGPkKt3iYCEyhqpkzMeQhGvKJ4iTMXvyWC"
+                    "GinsHofDPgeQhScKiDU4RECbGXgmsMBUaQCZFb4gyAqM"
                 } else {
                     "HTFF3JEuyrGY27Rah5dER9akYYrAL1HqoM9cPLseQyMq"
                 },
@@ -5359,7 +5359,7 @@ fn test_bank_hash_consistency(on_chain_epoch_stakes: bool) {
             assert_eq!(
                 bank.hash().to_string(),
                 if on_chain_epoch_stakes {
-                    "HZeAGWdJf7TyDLThyes1xnXbQvFtgA6RdY7KjKqykr7g"
+                    "2Sp7cJroxjhcwrS47JJUHryfJ2P5cKDt82Ukoqj5JB2T"
                 } else {
                     "EHxsiBzeLSMvgVcRQER8hMrbWemSuVwaGCT2NR9bVS73"
                 },
@@ -5679,7 +5679,7 @@ fn test_bank_hash_deterministic_with_stakes_cache(on_chain_epoch_stakes: bool) {
     assert_eq!(
         bank2.hash().to_string(),
         if on_chain_epoch_stakes {
-            "AmaGibNhhiErrCvxRYQripgNnLvHEqjQFS7S1zvMPiLA"
+            "2pXR5udNh5eFA4RbLQr8Rk7f2PUbAnwLKxRWNCJSF33T"
         } else {
             "EsMaSmYMotVMRm4zENtNy1WbVr4BhXDHyZeZ1zz1aSiL"
         },

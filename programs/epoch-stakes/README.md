@@ -1,9 +1,7 @@
 This is the Agave v5.0 runtime prototype for [SIMD-0676]. It also uses the
-[BLS signer-index amendment] to SIMD-0326. The account layout has 248-byte
+[BLS signer-index amendment] to SIMD-0326. Version 1 has 248-byte
 entries and retains the current snapshot epoch and seven previous epochs.
-Publication starts with version 2. The decoder can read the shared fields
-of archived 264-byte V1 prototype entries. Snapshot restore requires V2
-for accounts published under the feature.
+Snapshots created with the earlier 264-byte prototype must be regenerated.
 
 The snapshot taken at the start of epoch E supplies consensus in E + 1.
 The leader-schedule offset must equal the normal epoch length. Genesis,

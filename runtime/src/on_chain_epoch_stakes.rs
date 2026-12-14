@@ -187,8 +187,7 @@ pub(crate) fn restore_epoch_stakes(
         };
         let header = stakes_format::deserialize_header(account.data())
             .ok_or(RestoreError::Invalid(epoch))?;
-        if header.version != stakes_format::VERSION || header.epoch != epoch || account.executable()
-        {
+        if header.epoch != epoch || account.executable() {
             return Err(RestoreError::Invalid(epoch));
         }
         let entries =
@@ -943,19 +942,15 @@ mod tests {
         let address = epoch_stakes_address(1);
         let original = bank.get_account(&address).unwrap();
         assert!(restore_epoch_stakes(&bank).is_ok());
-        // This bank requires V2 even when the common fields match a valid V1 row.
+
+        // Reject snapshots with the earlier prototype's two extra slot fields.
         let mut old_data = original.data().to_vec();
         assert_eq!(
             old_data.len(),
             stakes_format::HEADER_SIZE + stakes_format::ENTRY_SIZE
         );
-        old_data[..4].copy_from_slice(&1u32.to_le_bytes());
         let health_offset = stakes_format::HEADER_SIZE + 144;
         old_data.splice(health_offset..health_offset, [0xff; 16]);
-        assert_eq!(
-            stakes_format::get_all_entries(&old_data).unwrap(),
-            stakes_format::get_all_entries(original.data()).unwrap()
-        );
         let mut old = original.clone();
         old.set_data_from_slice(&old_data);
         bank.store_account(&address, &old);
