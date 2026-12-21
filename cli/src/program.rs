@@ -50,7 +50,7 @@ use {
         instruction::{self as loader_v3_instruction, MINIMUM_EXTEND_PROGRAM_BYTES},
         state::UpgradeableLoaderState,
     },
-    solana_message::{VersionedMessage, v1::MAX_TRANSACTION_SIZE},
+    solana_message::VersionedMessage,
     solana_packet::PACKET_DATA_SIZE,
     solana_program_runtime::{
         deploy::morph_into_deployment_environment, execution_budget::SVMTransactionExecutionBudget,
@@ -66,6 +66,7 @@ use {
         request::MAX_MULTIPLE_ACCOUNTS,
     },
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
+    solana_runtime_transaction::transaction_limits::MAX_V1_TRANSACTION_SIZE,
     solana_sbpf::{
         elf::{ElfError, Executable, get_sbpf_version},
         error::EbpfError,
@@ -612,6 +613,7 @@ impl ProgramSubCommands for App<'_, '_> {
                                 .index(1)
                                 .value_name("ACCOUNT_ADDRESS")
                                 .takes_value(true)
+                                .validator(is_valid_pubkey)
                                 .help("Address of the program or buffer account to close"),
                         )
                         .arg(
@@ -1004,7 +1006,7 @@ pub fn parse_program_subcommand(
             let account_pubkey = if matches.is_present("buffers") {
                 None
             } else {
-                pubkey_of(matches, "account")
+                pubkey_of_signer(matches, "account", wallet_manager)?
             };
 
             let recipient_pubkey = if let Some(recipient_pubkey) =
@@ -2664,7 +2666,7 @@ async fn is_unbound_loader_v3_instruction_data_active(rpc_client: &RpcClient) ->
 
 pub fn calculate_max_chunk_size(baseline_msg: VersionedMessage) -> usize {
     // Reserve one byte for growth of the instruction data length encoding.
-    let size_limit = MAX_TRANSACTION_SIZE - 1;
+    let size_limit = MAX_V1_TRANSACTION_SIZE - 1;
     let tx_size = wincode::serialized_size(&VersionedTransaction {
         signatures: vec![
             Signature::default();
@@ -2988,6 +2990,26 @@ async fn do_process_program_upgrade(
             );
 
             (initial_message, write_messages, balance_needed)
+        } else if !program_data.is_empty() {
+            // Only the buffer's address was provided. Write whatever the buffer is missing, so that
+            // the program is never upgraded from a partially written buffer.
+            let buffer_program_data = buffer_program_data
+                .ok_or("Buffer account not created yet, must provide a key pair")?;
+            let write_messages = build_write_messages(
+                is_unbound_loader_v3_instruction_data_active(&rpc_client).await,
+                program_data,
+                &buffer_program_data,
+                buffer_pubkey,
+                &upgrade_authority.pubkey(),
+                &fee_payer_signer.pubkey(),
+                blockhash,
+                &ComputeUnitConfig {
+                    compute_unit_price,
+                    compute_unit_limit,
+                },
+            );
+
+            (None, write_messages, 0)
         } else {
             (None, vec![], 0)
         };
@@ -3487,7 +3509,7 @@ mod tests {
     };
 
     #[test_case(false, 4, PACKET_DATA_SIZE; "capped")]
-    #[test_case(true, 1, MAX_TRANSACTION_SIZE; "SIMD-0648")]
+    #[test_case(true, 1, MAX_V1_TRANSACTION_SIZE; "SIMD-0648")]
     fn test_build_write_messages(
         unbound_loader_v3_instruction_data: bool,
         writes_per_message: usize,
@@ -3522,7 +3544,7 @@ mod tests {
                 message: message.clone(),
             };
             assert!(
-                wincode::serialized_size(&transaction).unwrap() as usize <= MAX_TRANSACTION_SIZE
+                wincode::serialized_size(&transaction).unwrap() as usize <= MAX_V1_TRANSACTION_SIZE
             );
             for instruction in message.instructions() {
                 assert!(instruction.data.len() <= max_instruction_data_len);
@@ -4581,6 +4603,18 @@ mod tests {
                 signers: vec![Box::new(read_keypair_file(&keypair_file).unwrap())],
             }
         );
+
+        // An address that does not parse is rejected. It must not turn into
+        // `account_pubkey: None`, which closes every buffer of the authority.
+        for invalid_address in ["AbCd…WxYz", "not-a-pubkey", "/nonexistent/keypair.json"] {
+            let result = test_commands.clone().get_matches_from_safe(vec![
+                "test",
+                "program",
+                "close",
+                invalid_address,
+            ]);
+            assert!(result.is_err(), "accepted {invalid_address}");
+        }
 
         // with bypass-warning
         write_keypair_file(&authority_keypair, &authority_keypair_file).unwrap();

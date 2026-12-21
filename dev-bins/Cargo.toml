@@ -3,7 +3,6 @@ members = [
     "../accounts-db/store-tool",
     "../conformance",
     "../ledger-tool",
-    "../svm-conformance",
 ]
 
 resolver = "2"
@@ -59,12 +58,12 @@ itertools = "0.15.0"
 jemallocator = { package = "tikv-jemallocator", version = "0.6.0", features = ["unprefixed_malloc_on_supported_platforms"] }
 log = "0.4.28"
 num_cpus = "1.17.0"
-pretty-hex = "0.4.3"
+pretty-hex = "0.5.2"
 prost = "0.14.6"
-protosol = "=17.0.0"
+protosol = "=19.0.0"
 rayon = "1.12.0"
 regex = "1.13.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.157"
 signal-hook = "0.4.6"
@@ -73,7 +72,6 @@ solana-account-decoder = { path = "../account-decoder", version = "=5.0.0-alpha.
 solana-accounts-db = { path = "../accounts-db", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-address-lookup-table-interface = "4.0.0"
 solana-bloom = { path = "../bloom", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-bls-signatures = { version = "4.0.0", features = ["serde"] }
 solana-clap-utils = { path = "../clap-utils", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-cli-output = { path = "../cli-output", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-clock = "4.0.0"
@@ -109,7 +107,7 @@ solana-rpc-client-api = { path = "../rpc-client-api", version = "=5.0.0-alpha.2"
 solana-runtime = { path = "../runtime", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-runtime-transaction = { path = "../runtime-transaction", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-sanitize = "3.0.1"
-solana-sbpf = { version = "=0.29.0", default-features = false }
+solana-sbpf = { version = "0.32.0", default-features = false }
 solana-sdk-ids = "3.1.0"
 solana-shred-version = "3.0.1"
 solana-signature = { version = "3.4.1", default-features = false }
@@ -139,7 +137,7 @@ solana-transaction-status = { path = "../transaction-status", version = "=5.0.0-
 solana-unified-scheduler-pool = { path = "../unified-scheduler-pool", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-version = { path = "../version", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
 solana-vote = { path = "../vote", version = "=5.0.0-alpha.2", features = ["agave-unstable-api"] }
-solana-vote-interface = "8.0.0"
+solana-vote-interface = "10.0.0"
 solana-vote-program = { path = "../programs/vote", version = "=5.0.0-alpha.2", default-features = false, features = ["agave-unstable-api"] }
 tempfile = "3.23.0"
 test-case = "3.4.1"

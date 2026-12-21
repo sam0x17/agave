@@ -259,7 +259,8 @@ fn restore_vote_account(entry: &EpochStakesEntry, legacy: &VoteAccount) -> Optio
             state.commission = u8::try_from(entry.inflation_rewards_commission_bps / 100).ok()?;
             &mut state.epoch_credits
         }
-        VoteStateVersions::Uninitialized => return None,
+        // The V5 variant is an empty placeholder. Restoring it requires a V5 reader.
+        VoteStateVersions::Uninitialized | VoteStateVersions::V5 => return None,
     };
     if let Some(epoch) = entry.last_reward_epoch {
         *credits.last_mut()? = (

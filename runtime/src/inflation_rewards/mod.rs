@@ -192,7 +192,7 @@ fn calculate_stake_rewards<'a>(
     let CalculationEnvironment {
         stake_history,
         new_rate_activation_epoch,
-        point_value,
+        total_rewards_for_epoch,
         rewarded_epoch,
         ..
     } = calculation_environment;
@@ -213,7 +213,7 @@ fn calculate_stake_rewards<'a>(
 
     // Drive credits_observed forward unconditionally when rewards are disabled
     // or when this is the stake's activation epoch
-    if point_value.rewards == 0 {
+    if total_rewards_for_epoch == 0 {
         if let Some(inflation_point_calc_tracer) = inflation_point_calc_tracer.as_ref() {
             inflation_point_calc_tracer(&SkippedReason::DisabledInflation.into());
         }
@@ -271,7 +271,7 @@ fn calculate_stake_rewards<'a>(
             rewards,
             voter_rewards,
             staker_rewards,
-            point_value.clone(),
+            total_rewards_for_epoch,
         ));
     }
 
@@ -310,9 +310,12 @@ fn commission_split_preserve_lamports(commission_bps: u16, on: u64) -> (u64, u64
 #[cfg(test)]
 mod tests {
     use {
-        self::points::{PointValue, null_tracer},
+        self::points::null_tracer,
         super::*,
-        crate::reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
+        crate::{
+            block_component_processor::vote_reward::increment_credits,
+            reward_epoch_delegated_stakes::RewardEpochDelegatedStakes,
+        },
         proptest::prelude::*,
         solana_clock::Epoch,
         solana_native_token::LAMPORTS_PER_SOL,
@@ -387,7 +390,8 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
-            handler.increment_credits(
+            increment_credits(
+                handler.epoch_credits_mut(),
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
@@ -412,10 +416,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 1_000_000_000,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1_000_000_000,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -442,10 +443,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 1,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -478,7 +476,8 @@ mod tests {
             get_ag_params(&reward_epoch_delegated_stakes);
 
         let inc_credits = |handler: &mut VoteStateHandler, epoch: Epoch, credits: u64| {
-            handler.increment_credits(
+            increment_credits(
+                handler.epoch_credits_mut(),
                 epoch + first_ag_epoch,
                 NonZero::new(credits * ag_total_stake_multiplier).unwrap(),
             );
@@ -496,10 +495,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 1_000_000_000,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1_000_000_000,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -529,10 +525,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 2,
-                        points: 2 // all his
-                    },
+                    total_rewards_for_epoch: 2,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -560,10 +553,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 1,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -594,10 +584,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 1,
-                    point_value: &PointValue {
-                        rewards: 2,
-                        points: 2
-                    },
+                    total_rewards_for_epoch: 2,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -627,10 +614,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 2,
-                        points: 2
-                    },
+                    total_rewards_for_epoch: 2,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -659,10 +643,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 4,
-                        points: 4
-                    },
+                    total_rewards_for_epoch: 4,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -694,10 +675,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 4,
-                        points: 4
-                    },
+                    total_rewards_for_epoch: 4,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -719,10 +697,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 4,
-                        points: 4
-                    },
+                    total_rewards_for_epoch: 4,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -751,10 +726,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 0,
-                        points: 4
-                    },
+                    total_rewards_for_epoch: 0,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -783,10 +755,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 0,
-                        points: 4
-                    },
+                    total_rewards_for_epoch: 0,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -881,10 +850,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 1,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -914,10 +880,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 2,
-                    point_value: &PointValue {
-                        rewards: 1,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -952,10 +915,7 @@ mod tests {
                 DelegatedVoteState::from(vote_state.as_ref_v4()),
                 CalculationEnvironment {
                     rewarded_epoch: 0,
-                    point_value: &PointValue {
-                        rewards: 1_000_000_000,
-                        points: 1
-                    },
+                    total_rewards_for_epoch: 1_000_000_000,
                     stake_history,
                     new_rate_activation_epoch,
                 },
@@ -979,14 +939,11 @@ mod tests {
             delegation: Delegation::new(&Pubkey::default(), 1, u64::MAX),
             credits_observed: 0,
         };
-        let point_value = PointValue {
-            rewards: 4,
-            points: 1,
-        };
+        let total_rewards_for_epoch = 4;
         let stake_history = StakeHistory::default();
         let calculation_environment = || CalculationEnvironment {
             rewarded_epoch: 0,
-            point_value: &point_value,
+            total_rewards_for_epoch,
             stake_history: &stake_history,
             new_rate_activation_epoch: None,
         };
@@ -1051,10 +1008,7 @@ mod tests {
             },
             credits_observed: 0,
         };
-        let point_value = PointValue {
-            rewards: 1_000_000_000,
-            points: 1,
-        };
+        let total_rewards_for_epoch = 1_000_000_000;
         let stake_history = StakeHistory::default();
 
         // inactive stake does not have credits_observed advanced
@@ -1066,7 +1020,7 @@ mod tests {
                 DelegatedVoteState::from(&vote_state),
                 CalculationEnvironment {
                     rewarded_epoch: first_ag_epoch,
-                    point_value: &point_value,
+                    total_rewards_for_epoch,
                     stake_history: &stake_history,
                     new_rate_activation_epoch: None,
                 },

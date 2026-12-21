@@ -17,11 +17,11 @@ The cache retains eight epochs while this feature is active so those legacy
 inputs remain available for every retained account. No snapshot wire fields are
 removed, and collector payment rules are unchanged.
 
-This revision supports vote-state formats through V4. Those formats have scalar
-commissions and no registered location, so the location field is zero. The
-format can encode the signed coordinates specified by SIMD-0674. Reading future
-location fields and selecting future V5 commission schedules requires the
-corresponding vote-state APIs to land first.
+Agave's `VoteStateView` currently reads vote accounts through V4. The prototype
+copies each commission rate at the epoch boundary and publishes a zero location
+for accounts without one. [SIMD-0701] keeps both commission rates as scalar
+values in V5 and requires a zero location until SIMD-0674. V5 support needs a
+reader for the new layout before the prototype can use those accounts.
 
 Tests cover the wire offsets and absent values, invalid accounts, publication
 and closure, funding, raw commissions, old reward tuples, excluded BLS entries,
@@ -37,5 +37,6 @@ The feature remains unactivated. Future vote-state adapters and removal of
 redundant snapshot wire fields are still required before this prototype can
 replace the complete historical manifest data.
 
-[SIMD-0676]: https://github.com/solana-foundation/solana-improvement-documents/pull/676
+[SIMD-0676]: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0676-on-chain-epoch-stakes.md
 [BLS signer-index amendment]: https://github.com/solana-foundation/solana-improvement-documents/pull/727
+[SIMD-0701]: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0701-vote-account-v5.md
