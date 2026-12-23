@@ -26,6 +26,7 @@ members = [
     "cpu-utils",
     "download-utils",
     "entry",
+    "event-types",
     "faucet",
     "faucet-cli",
     "feature-set",
@@ -194,6 +195,7 @@ agave-bls-cert-verify = { path = "bls-cert-verify", version = "=5.1.0-alpha.0", 
 agave-bls-sigverify = { path = "bls-sigverify", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-cpu-utils = { path = "cpu-utils", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-event-system = "0.3.1"
+agave-event-types = { path = "event-types", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-feature-set = { path = "feature-set", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-fs = { path = "fs", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
 agave-geyser-plugin-host = { path = "geyser-plugin-host", version = "=5.1.0-alpha.0", features = ["agave-unstable-api"] }
@@ -278,7 +280,7 @@ hidapi = { version = "2.6.7", default-features = false }
 http = "1.6.0"
 humantime = "2.4.0"
 hyper-util = "0.1.22"
-imbl = "7.0.2"
+imbl = "7.1.0"
 indexmap = "2.15.0"
 indicatif = "0.18.6"
 io-uring = { version = "0.7.17", features = ["io_safety"] }
@@ -545,11 +547,11 @@ strum = "0.28.0"
 strum_macros = "0.28.0"
 sys-info = "0.9.1"
 sysctl = "0.7.1"
-tar = "0.4.46"
+tar = "0.4.47"
 tempfile = "3.27.0"
 test-case = "3.4.1"
 thiserror = "2.0.21"
-tokio = "1.53.3"
+tokio = "1.54.2"
 tokio-stream = "0.1.19"
 tokio-tungstenite = "0.28.0"
 tokio-util = "0.7.19"

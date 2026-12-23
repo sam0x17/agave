@@ -633,7 +633,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let missing_command = SetRootCommand {
         new_root: Block::new_unique(2),
     };
-    ReplayStage::process_set_root_command(missing_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        missing_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+        &mut Publisher::stub(),
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(2));
     assert!(transaction_status_receiver.is_empty());
@@ -641,7 +647,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let mismatched_command = SetRootCommand {
         new_root: Block::new_unique(1),
     };
-    ReplayStage::process_set_root_command(mismatched_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        mismatched_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+        &mut Publisher::stub(),
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(1));
     assert!(transaction_status_receiver.is_empty());
@@ -660,6 +672,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
         &context,
         &my_pubkey,
         &mut progress,
+        &mut Publisher::stub(),
     );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(votor_commitment_receiver.is_empty());
@@ -676,6 +689,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
         &context,
         &my_pubkey,
         &mut progress,
+        &mut Publisher::stub(),
     );
     assert_eq!(bank_forks.read().unwrap().root(), 1);
     assert!(blockstore.is_root(1));
@@ -952,6 +966,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::default(),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1133,7 +1148,15 @@ fn test_clear_slots_clears_status_cache_for_removed_bank() {
     assert!(bank_forks.read().unwrap().get(1).is_none());
     assert!(bank1.get_signature_status(&transfer_signature).is_some());
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     assert!(bank1.get_signature_status(&transfer_signature).is_none());
 }
@@ -1173,6 +1196,7 @@ fn test_clear_slots_propagates_transaction_status_disconnect() {
                 &mut progress,
                 &mut Vec::new(),
                 Some((&transaction_status_sender, source, purge_input)),
+                &mut Publisher::stub()
             ),
             Err(ReplayStageError::PurgeTransactionHistory { slot: 1, .. })
         );
@@ -1248,6 +1272,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1265,6 +1290,7 @@ fn test_switch_bank_purges_cleared_descendants() {
         &mut progress,
         &mut Vec::new(),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1380,6 +1406,7 @@ async fn test_bank_removal_corrects_processed_account_notifications() {
         &mut progress,
         &mut Vec::new(),
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(pending_switch.is_none());
@@ -1489,6 +1516,7 @@ fn test_update_parent_restart() {
         &receiver,
         Some(&entry_notification_sender),
         Some(&transaction_status_sender),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1511,6 +1539,63 @@ fn test_update_parent_restart() {
     assert_eq!(update_parent.cleared_bank_id, cleared_bank_id);
     assert_eq!(update_parent.parent_slot, slot_meta.parent_slot.unwrap());
     assert_eq!(update_parent.parent_block_id, slot_meta.parent_block_id);
+}
+
+#[test]
+fn test_generate_new_bank_forks_requires_consecutive_parent_within_leader_window() {
+    let AlpenglowReplayComponents {
+        blockstore,
+        bank_forks,
+        mut progress,
+        leader_schedule_cache,
+        ..
+    } = alpenglow_replay_components(tr(0) / tr(4));
+
+    let parent = bank_forks.read().unwrap().get(4).unwrap();
+    for (slot, parent_slot, parent_block_id) in [
+        (1, 0, BlockId::default()),
+        (5, 4, parent.block_id().unwrap()),
+        (6, 4, parent.block_id().unwrap()),
+        (7, 0, BlockId::default()),
+        (8, 0, BlockId::default()),
+    ] {
+        let header = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot,
+            parent_block_id,
+        });
+        blockstore
+            .insert_shreds(block_marker_shreds(slot, parent_slot, header, 0), true)
+            .unwrap();
+    }
+
+    ReplayStage::generate_new_bank_forks(
+        NewBankForksContext {
+            blockstore: &blockstore,
+            bank_forks: &bank_forks,
+            highest_parent_ready: &RwLock::default(),
+            finalized_chain: &FinalizedChain::default(),
+            leader_schedule_cache: &leader_schedule_cache,
+            rpc_subscriptions: None,
+            slot_status_notifier: &None,
+            transaction_status_sender: None,
+            my_pubkey: &Pubkey::new_unique(),
+        },
+        &mut Publisher::stub(),
+        &mut progress,
+        &mut ReplayLoopTiming::default(),
+    )
+    .unwrap();
+
+    let forks = bank_forks.read().unwrap();
+    for (slot, parent_slot) in [(1, 0), (5, 4), (8, 0)] {
+        assert_eq!(forks.get(slot).unwrap().parent_slot(), parent_slot);
+        assert!(!blockstore.is_dead(slot));
+    }
+    for slot in [6, 7] {
+        assert!(forks.get(slot).is_none());
+        assert!(!progress.contains_key(&slot));
+        assert!(blockstore.is_dead(slot));
+    }
 }
 
 #[test_case(false; "transaction_status_connected")]
@@ -1574,6 +1659,7 @@ fn test_headerless_update_parent(transaction_status_disconnected: bool) {
             my_pubkey: &my_pubkey,
             finalized_chain: &FinalizedChain::default(),
         },
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     );
@@ -1646,6 +1732,7 @@ fn test_abandon_invalidates() {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1698,6 +1785,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1737,6 +1825,7 @@ fn test_update_parent_keeps_hard() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -1881,6 +1970,7 @@ fn test_spurious_update_parent_boundary(replayed_shreds: u64, should_be_hard: bo
         &mut Vec::new(),
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(!blockstore.is_dead(slot));
@@ -1963,6 +2053,7 @@ fn test_soft_dead_restarts() {
             &mut Vec::new(),
             None,
             Some(&transaction_status_sender),
+            &mut Publisher::stub()
         )
         .unwrap()
     );
@@ -2004,6 +2095,7 @@ fn test_full_soft_dead_hardens() {
         &mut Vec::new(),
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -2025,7 +2117,8 @@ fn test_generate_new_bank_forks_respects_parent_ready_and_finalization() {
         leader_schedule_cache,
         ..
     } = alpenglow_replay_components(tr(0));
-    for slot in [44, 45, 49, 50] {
+    // Each child skips slots from the root, so it must open a leader window.
+    for slot in [44, 48, 52, 56] {
         blockstore.add_tree(tr(0) / tr(slot), false, true, 2, Hash::default());
     }
 
@@ -2041,6 +2134,7 @@ fn test_generate_new_bank_forks_respects_parent_ready_and_finalization() {
                 &my_pubkey,
                 finalized_chain,
             ),
+            &mut Publisher::stub(),
             &mut progress,
             &mut ReplayLoopTiming::default(),
         )
@@ -2049,22 +2143,22 @@ fn test_generate_new_bank_forks_respects_parent_ready_and_finalization() {
 
     generate_forks(&finalized_chain);
     assert!(bank_forks.read().unwrap().get(44).is_some());
-    assert!(bank_forks.read().unwrap().get(45).is_none());
+    assert!(bank_forks.read().unwrap().get(48).is_none());
 
-    highest_parent_ready.write().unwrap().0 = 5;
+    highest_parent_ready.write().unwrap().0 = 8;
     generate_forks(&finalized_chain);
-    assert!(bank_forks.read().unwrap().get(45).is_some());
-    assert!(bank_forks.read().unwrap().get(49).is_none());
+    assert!(bank_forks.read().unwrap().get(48).is_some());
+    assert!(bank_forks.read().unwrap().get(52).is_none());
 
     finalized_chain.update(
-        [(Block::new_unique(49), Instant::now())],
+        [(Block::new_unique(52), Instant::now())],
         &blockstore,
         &bank_forks,
         0,
     );
     generate_forks(&finalized_chain);
-    assert!(bank_forks.read().unwrap().get(49).is_some());
-    assert!(bank_forks.read().unwrap().get(50).is_none());
+    assert!(bank_forks.read().unwrap().get(52).is_some());
+    assert!(bank_forks.read().unwrap().get(56).is_none());
 }
 
 #[test]
@@ -2111,6 +2205,7 @@ fn test_replay_own_update_full() {
             my_pubkey: &my_pubkey,
             finalized_chain: &FinalizedChain::default(),
         },
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     )
@@ -2308,7 +2403,15 @@ fn test_clear_slots_purges_program_cache_for_removed_banks() {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
     }
 
-    ReplayStage::clear_slots([1, 2, 3], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1, 2, 3],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     for (program_id, _) in deployments {
         assert_cache_contents(&bank0, &program_id, &[]);
@@ -2336,7 +2439,15 @@ fn test_clear_slots_purges_descendant_program_cache() {
     ) = setup_program_cache_purge_test();
     let bank0 = bank_forks.read().unwrap().root_bank();
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [1],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
 
     for slot in [1, 2, 3] {
         assert!(bank_forks.read().unwrap().get(slot).is_none());
@@ -2393,6 +2504,7 @@ fn test_switch_bank_purges_equivocated_program_cache() {
         &mut progress,
         &mut Vec::new(),
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -2504,6 +2616,7 @@ fn test_finalized_skipped_replay_stops_without_dead_mark() {
         &mut Vec::new(),
         &[replay_result],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(new_frozen_slots.is_empty());
@@ -2652,13 +2765,13 @@ fn test_process_finalized_blocks() {
     let bank0 = bank_forks.read().unwrap().get(0).unwrap();
     let new_bank = |slot| Bank::new_from_parent(bank0.clone(), SlotLeader::default(), slot);
 
-    // Slot 1 is frozen, slots 2 and 8 are being replayed, slot 3 is our leader bank, and slots
-    // 4 and 5 have shreds but no bank yet. All of them are children of the root.
-    for bank in [new_bank(2), new_bank(3).mark_leader_bank(), new_bank(8)] {
+    // Slot 1 is frozen, slots 4 and 24 are being replayed, slot 8 is our leader bank,
+    // and slots 12 and 16 have shreds but no bank yet.
+    for bank in [new_bank(4), new_bank(8).mark_leader_bank(), new_bank(24)] {
         bank_forks.write().unwrap().insert(bank);
     }
-    progress.insert(2, ForkProgress::new(Hash::default(), 0, 0, None));
-    for slot in [2, 4, 5] {
+    progress.insert(4, ForkProgress::new(Hash::default(), 0, 0, None));
+    for slot in [4, 12, 16] {
         blockstore
             .insert_shreds(
                 alpenglow_complete_slot_shreds(&new_bank(slot), vec![]),
@@ -2668,21 +2781,21 @@ fn test_process_finalized_blocks() {
     }
     let get_bank = |slot| bank_forks.read().unwrap().get(slot).unwrap();
 
-    // Blocks 5 and 7 are finalized. Block 7's parent is block 5, whose parent is the root.
-    let block5 = Block {
-        slot: 5,
+    // Blocks 16 and 20 are finalized. Block 20's parent is block 16, whose parent is the root.
+    let block16 = Block {
+        slot: 16,
         block_id: BlockId::from(
             blockstore
-                .get_double_merkle_root(5, BlockLocation::Original)
+                .get_double_merkle_root(16, BlockLocation::Original)
                 .unwrap()
                 .unwrap(),
         ),
     };
-    let block7 = Block::new_unique(7);
-    store_parent(&blockstore, block7, block5);
+    let block20 = Block::new_unique(20);
+    store_parent(&blockstore, block20, block16);
     let mut finalized_chain = FinalizedChain::default();
     ReplayStage::process_finalized_blocks(
-        PendingFinalizedBlocks::from([(block5, Instant::now()), (block7, Instant::now())]),
+        PendingFinalizedBlocks::from([(block16, Instant::now()), (block20, Instant::now())]),
         &mut finalized_chain,
         &mut Instant::now(),
         &blockstore,
@@ -2691,16 +2804,24 @@ fn test_process_finalized_blocks() {
     );
     // The bank skipped by the finalized chain, and the bank above the latest finalized block that
     // doesn't descend from it, stop executing.
-    assert!(get_bank(2).is_replay_cancel_requested());
-    assert!(get_bank(2).try_enter_transaction_execution().is_none());
-    assert!(get_bank(8).is_replay_cancel_requested());
+    assert!(get_bank(4).is_replay_cancel_requested());
+    assert!(get_bank(4).try_enter_transaction_execution().is_none());
+    assert!(get_bank(24).is_replay_cancel_requested());
     // Frozen banks and our leader banks are left alone.
     assert!(!get_bank(1).is_replay_cancel_requested());
-    assert!(!get_bank(3).is_replay_cancel_requested());
+    assert!(!get_bank(8).is_replay_cancel_requested());
 
     // Replay doesn't create banks that finality excludes, even for a cleared cancelled bank, but
     // creates the banks of the finalized chain.
-    ReplayStage::clear_slots([2], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        [4],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+        &mut Publisher::stub(),
+    )
+    .unwrap();
     ReplayStage::generate_new_bank_forks(
         new_bank_forks_context(
             &blockstore,
@@ -2710,13 +2831,14 @@ fn test_process_finalized_blocks() {
             &my_pubkey,
             &finalized_chain,
         ),
+        &mut Publisher::stub(),
         &mut progress,
         &mut ReplayLoopTiming::default(),
     )
     .unwrap();
-    assert!(bank_forks.read().unwrap().get(2).is_none());
     assert!(bank_forks.read().unwrap().get(4).is_none());
-    assert!(bank_forks.read().unwrap().get(5).is_some());
+    assert!(bank_forks.read().unwrap().get(12).is_none());
+    assert!(bank_forks.read().unwrap().get(16).is_some());
 }
 
 #[test]
@@ -2746,6 +2868,7 @@ fn test_complete_cancelled_bank_is_not_frozen() {
         &mut Vec::new(),
         &[ReplaySlotFromBlockstore::new(slot)],
         &Pubkey::new_unique(),
+        &mut Publisher::stub(),
     )
     .unwrap();
     assert!(new_frozen_slots.is_empty());
@@ -2791,6 +2914,7 @@ fn test_update_parent_restarts_cancelled_slot() {
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 
@@ -2866,6 +2990,7 @@ fn test_update_parent_restarts_cancelled_slot_at_boundary(parent_slot: Slot, res
         &receiver,
         None,
         None,
+        &mut Publisher::stub(),
     )
     .unwrap();
 

@@ -194,7 +194,7 @@ use {
         },
     },
     solana_svm_callback::{
-        AccountLoadCallback, InvokeContextCallback, TransactionProcessingCallback,
+        AccountLoadCallback, InvokeContextCallback, LeaderInfo, TransactionProcessingCallback,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::svm_message::{SVMMessage, SVMStaticMessage},
@@ -3989,6 +3989,8 @@ impl Bank {
         sanitized_epoch: Epoch,
         alt_invalidation_slot: Slot,
     ) -> Result<()> {
+        self.check_v0_disabled(transaction)?;
+
         // If the transaction was sanitized before this bank's epoch,
         // additional checks are necessary.
         if self.epoch() != sanitized_epoch {
@@ -5642,6 +5644,10 @@ impl Bank {
     where
         D: AsRef<[u8]>,
     {
+        let remove_transaction_v0 = self.feature_set.snapshot().remove_transaction_v0;
+        if remove_transaction_v0 && matches!(tx.version(), TransactionVersion::V0) {
+            return Err(TransactionError::UnsupportedVersion);
+        }
         let max_transaction_size = match tx.version() {
             TransactionVersion::V1 => MAX_V1_TRANSACTION_SIZE,
             _ => PACKET_DATA_SIZE,
@@ -6805,6 +6811,13 @@ impl InvokeContextCallback for Bank {
             precompile.verify(data, &instruction_datas, &self.feature_set)
         } else {
             Err(PrecompileError::InvalidPublicKey)
+        }
+    }
+
+    fn get_leader_info(&self) -> LeaderInfo {
+        LeaderInfo {
+            identity: self.leader.id,
+            vote: self.leader.vote_address,
         }
     }
 }

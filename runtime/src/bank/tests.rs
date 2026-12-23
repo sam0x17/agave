@@ -9,7 +9,6 @@ use {
         bank::{BankRc, partitioned_epoch_rewards::EpochRewardPhase},
         bank_client::BankClient,
         bank_forks::BankForks,
-        block_component_processor::vote_reward::increment_credits,
         epoch_stakes::VersionedEpochStakes,
         genesis_utils::{
             self, GenesisConfigInfo, ValidatorVoteKeypairs, activate_all_features,
@@ -130,9 +129,8 @@ use {
     solana_vote_program::{
         vote_instruction,
         vote_state::{
-            self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoteStateVersions,
-            VoterWithBLSArgs, create_bls_pubkey_and_proof_of_possession,
-            create_v4_account_with_authorized, handler::VoteStateHandler,
+            self, BlockTimestamp, VoteAuthorize, VoteInit, VoteStateV4, VoterWithBLSArgs,
+            create_bls_pubkey_and_proof_of_possession, create_v4_account_with_authorized,
         },
     },
     spl_generic_token::token,
@@ -141,7 +139,6 @@ use {
         collections::{BTreeMap, HashMap, HashSet},
         convert::TryInto,
         io::Cursor,
-        num::NonZero,
         str::FromStr,
         sync::{
             Arc,
@@ -5382,17 +5379,8 @@ fn test_bank_hash_deterministic_with_stakes_cache(on_chain_epoch_stakes: bool) {
     for (validator_index, validator_keypairs) in validator_keypairs.iter().enumerate() {
         let vote_pubkey = validator_keypairs.vote_keypair.pubkey();
         let mut vote_account = bank0.get_account(&vote_pubkey).unwrap();
-        let mut vote_state = VoteStateHandler::new_v4(
-            VoteStateV4::deserialize(vote_account.data(), &vote_pubkey).unwrap(),
-        );
-        increment_credits(
-            vote_state.epoch_credits_mut(),
-            bank0.epoch(),
-            NonZero::new(42).unwrap(),
-        );
-        vote_account
-            .set_state(&VoteStateVersions::V4(Box::new(vote_state.unwrap_v4())))
-            .unwrap();
+        let vote_state = VoteStateViewMut::new_v4(vote_account.data_as_mut_slice()).unwrap();
+        vote_state.increment_credits(bank0.epoch(), 42).unwrap();
         bank0.store_account_and_update_capitalization(&vote_pubkey, &vote_account);
 
         for stake_index in 0..SNAPSHOT_STAKES_PER_VALIDATOR {
@@ -5628,9 +5616,9 @@ fn test_bank_hash_deterministic_with_stakes_cache(on_chain_epoch_stakes: bool) {
     assert_eq!(
         bank2.hash().to_string(),
         if on_chain_epoch_stakes {
-            "5Hwmd1oLBjoNGGVbaDSxqfMi1iEYPr1ajgkW1pAZypwS"
+            "9TRa27TaZJrkA6eL3DDvuJPdT9aj6XSts1B2UB454VkZ"
         } else {
-            "9264hCc5Czc5gh4BFio5foXKeK36M3A1nLjAPE53jqUX"
+            "DTqga26g4GFCQ29xEEQkaPLh1iKNCi7V7dzQuXUvepQa"
         },
     );
 }
@@ -8654,11 +8642,17 @@ fn test_verify_transactions_packet_data_size() {
     }
 }
 
-#[test]
-fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
+#[test_case(false; "allow_tx_v0")]
+#[test_case(true; "remove_tx_v0")]
+fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0(
+    remove_transaction_v0: bool,
+) {
     let GenesisConfigInfo { genesis_config, .. } =
         create_genesis_config_with_leader(42, &solana_pubkey::new_rand(), 42);
-    let bank = Bank::new_for_tests(&genesis_config);
+    let mut bank = Bank::new_for_tests(&genesis_config);
+    if !remove_transaction_v0 {
+        bank.deactivate_feature(&feature_set::remove_transaction_v0::id());
+    }
 
     let recent_blockhash = Hash::new_unique();
     let keypair = Keypair::new();
@@ -8711,12 +8705,18 @@ fn test_verify_transactions_tx_v1_size_limit_does_not_relax_legacy_or_v0() {
 
     let v0_tx = oversized_but_tx_v1_sized(&make_v0_transaction);
     let v0_transaction_view = transaction_view_from_versioned_transaction(v0_tx).unwrap();
-    assert_matches!(
+    let expected_v0_error = if remove_transaction_v0 {
+        TransactionError::UnsupportedVersion
+    } else {
+        TransactionError::SanitizeFailure
+    };
+    assert_eq!(
         bank.verify_transaction(
             v0_transaction_view,
             TransactionVerificationMode::FullVerification
-        ),
-        Err(TransactionError::SanitizeFailure)
+        )
+        .unwrap_err(),
+        expected_v0_error
     );
 
     let v1_tx = oversized_but_tx_v1_sized(&make_v1_transaction);
